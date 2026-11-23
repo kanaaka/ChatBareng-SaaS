@@ -1,3 +1,50 @@
+# v4.6.18 — Quote Reply Meluber di Mobile (scroll horizontal) — 2026-11-23
+
+**Latar:** Kanaka melaporkan di tampilan mobile, saat me-reply dengan quoted message
+yang panjang, chip quote keluar dari bubble sehingga muncul scroll horizontal di
+area chat. Dari UI jelas terlihat jelek.
+
+**Diagnosa (terukur, bukan dugaan):** chip quote dipatok `max-w-[280px]`, sedangkan
+bubble maksimal 70% lebar layar. Di layar 360px bubble hanya ~229,6px — chip 280px
+tumpah **66,4px** keluar bubble, dan `scrollWidth` container pesan jadi **410px**
+(viewport 360px) → scroll horizontal muncul. Di 390px sama: 419px vs 390px.
+Di desktop tidak terlihat karena bubble sudah lebar.
+
+**Catatan proses:** percobaan reproduksi pertama memakai harness HTML tiruan yang
+SALAH (flex column yang otomatis meng-clamp anak), sehingga bug tidak tereproduksi
+dan sempat disimpulkan "bukan `max-w-[280px]`". Setelah harness diganti —
+komponen `ChatDetail.vue` ASLI di-mount di Vite dengan data quoted panjang — bug
+tereplikasi persis dan penyebab terkonfirmasi.
+
+1. **Chip quote di dalam bubble** (`frontend/src/views/ChatDetail.vue`):
+   - `max-w-[280px]` → `w-full min-w-0` — chip mengikuti lebar bubble, tidak memaksa piksel.
+   - Ikon tipe quote diberi `shrink-0` agar tidak terhimpit.
+   - Wadah teks diberi `flex-1 overflow-hidden` supaya `truncate` benar-benar bekerja
+     (rantai `min-w-0` lengkap dari chip → teks → baris).
+   - Klik chip tetap membawa `dbMessageId` → scroll-to-original + highlight (tak berubah).
+
+2. **Container pesan diberi `overflow-x-hidden`** (`messagesContainer`):
+   - Pagar pengaman: elemen apa pun yang meluber tidak lagi bisa memaksa
+     scroll horizontal di seluruh area percakapan.
+   - `overflow-y-auto` dan `overscroll-contain` tetap seperti semula.
+
+3. **Media mengikuti lebar bubble** (gambar / video / audio / stiker):
+   - `max-w-[300px] w-full` → `max-w-full w-[300px]` (stiker `200px`).
+   - Sebelumnya di layar sempit media bisa memaksa lebar 300px; sekarang menyusut
+     mengikuti bubble dan hanya dibatasi lebar maksimumnya.
+
+**Bukti uji (Chrome headless, komponen asli):**
+
+| Viewport | Sebelum: chip | Sebelum: scroll | Sesudah: chip | Sesudah: scroll |
+|---|---|---|---|---|
+| 360px | 280px (tumpah 66,4px) | **YA** (410 vs 360) | 197,6px (di dalam bubble) | tidak (360 = 360) |
+| 390px | 280px (tumpah 66,4px) | **YA** (419 vs 390) | 197,6px (di dalam bubble) | tidak (390 = 390) |
+
+**Lingkup:** murni tampilan — tidak ada perubahan data, API, atau perilaku kirim pesan.
+`vite build` bersih.
+
+---
+
 # v4.6.17 — MediaViewer: Tombol Rotate 90° (siklus, tampilan saja) — 2026-11-23
 
 **Latar:** Admin CS melaporkan "tombol rotate di preview gambar tidak berfungsi".
