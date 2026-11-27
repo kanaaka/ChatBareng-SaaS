@@ -48,9 +48,11 @@
 
       <section v-for="s in t.sections" :key="s.heading" class="m3-card p-5 sm:p-6 mb-4">
         <h2 class="text-lg font-semibold mb-2">{{ s.heading }}</h2>
-        <p v-for="(p, i) in (s.paragraphs || [])" :key="'p'+i" class="text-sm mb-2 leading-relaxed">
-          {{ p }}
-        </p>
+        <!-- v4.6.19b — paragraphs statis memakai <strong> penekanan, jadi dirender
+             sebagai HTML (sebelumnya {{ p }} membuat tag bocor sebagai teks mentah).
+             Isi 100% string statis milik kami, NOL input pengguna — tidak ada XSS.
+             Jangan pernah isi paragraphs dari API/URL/query. -->
+        <p v-for="(p, i) in (s.paragraphs || [])" :key="'p'+i" class="text-sm mb-2 leading-relaxed" v-html="p"></p>
         <ol v-if="s.steps" class="legal-steps text-sm mt-2">
           <li v-for="(st, i) in s.steps" :key="'s'+i">{{ st }}</li>
         </ol>
@@ -73,7 +75,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, watchEffect, onBeforeUnmount } from 'vue'
 
 const lang = ref('en')
 const toggleLang = () => { lang.value = lang.value === 'id' ? 'en' : 'id' }
@@ -186,8 +188,19 @@ const CONTENT = {
 
 const t = computed(() => CONTENT[lang.value])
 
-onMounted(() => {
+// v4.6.19b — judul & atribut lang dokumen ikut bahasa yang dipilih.
+// Sebelumnya hanya diset sekali di onMounted, jadi tetap Inggris saat user pilih ID.
+const HTML_LANG = { en: 'en', id: 'id' }
+// Simpan nilai awal supaya halaman lain tidak mewarisi judul/lang halaman legal ini.
+const prevTitle = document.title
+const prevLang = document.documentElement.lang
+watchEffect(() => {
   document.title = t.value.title + ' — ChatBareng'
+  document.documentElement.lang = HTML_LANG[lang.value] || 'id'
+})
+onBeforeUnmount(() => {
+  document.title = prevTitle
+  document.documentElement.lang = prevLang || 'id'
 })
 </script>
 

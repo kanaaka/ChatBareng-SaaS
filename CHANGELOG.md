@@ -1,3 +1,46 @@
+# v4.6.19b — Perbaikan hasil audit: tag HTML bocor, guard tenant-lock, klaim keamanan — 2026-11-27
+
+**Latar:** v4.6.19 sudah merge ke `main`, tapi hasil QA produksi menunjukkan halaman
+`/privacy` dan `/data-deletion` **kosong** (build lama masih tersaji — bukan bug kode).
+Rilis ini memperbaiki temuan audit yang ditemukan saat verifikasi ulang, sebelum
+App Review Meta diajukan.
+
+**Temuan yang diperbaiki (audit independen 2 model: Gemini 4 Argon + Claude Haiku 5.5):**
+
+1. **HIGH — tag HTML bocor sebagai teks.** `paragraphs` dirender dengan `{{ p }}`
+   (interpolasi teks) padahal isinya mengandung `<strong>` penekanan, sehingga
+   reviewer Meta melihat literal `<strong>not</strong>` di halaman. Diperbaiki:
+   paragraf dirender dengan `v-html` (setara `bullets` yang sudah begitu). Seluruh
+   isi adalah string statis milik kami sendiri, NOL input pengguna/API/URL — tidak
+   ada permukaan XSS. Ditambahkan komentar penjaga agar tidak pernah diisi dari API.
+
+2. **MED — guard tenant-lock memblokir halaman publik.** `router.js` meng-redirect
+   tenant yang masa aktifnya habis ke `/login`, termasuk dari `/privacy`. Diperbaiki:
+   `publicPaths` dan `allowedWhileLocked` kini mencakup `/privacy`, `/data-deletion`,
+   `/guidebook`.
+
+3. **MED — klaim keamanan tidak akurat.** "stored encrypted at rest" dan
+   "access is logged" tidak terbukti di kode. Diganti dengan klaim yang terverifikasi
+   langsung dari sumber: teks pesan AES-256-GCM, aplikasi menolak start bila
+   `MSG_ENCRYPTION_KEY` tidak ada, media percakapan terenkripsi di disk.
+
+4. **LOW — judul halaman tidak ikut bahasa.** `document.title` hanya diset sekali di
+   `onMounted`. Diganti `watchEffect` yang juga menyetel `document.documentElement.lang`,
+   plus `onBeforeUnmount` untuk memulihkan nilai awal.
+
+**Catatan tindak lanjut keamanan BACKEND (di luar cakupan rilis frontend ini,
+dilaporkan terpisah ke tim engineering):**
+- `src/config.js:30` — `MEDIA_ENCRYPTION_KEY` default 64 angka nol, tanpa validasi
+  startup; `launcher/launcher-saas.js:169` menyetel default sama.
+- `src/routes/superadmin.js:1208` — logo tenant ditulis plaintext
+  (`fs.writeFileSync`), ikut masuk arsip backup.
+Kedua hal ini TIDAK diklaim di halaman publik — teks sudah dipersempit ke media
+percakapan dan ke muatan basis data agar tidak menyesatkan reviewer.
+
+**QA:** build bersih 2,6 dtk. 22/22 assertion PASS pada dua halaman (tanpa login, tanpa
+redirect, konten penuh, tag ter-render, judul & `lang` ikut toggle EN/ID, entitas
+PT Cita Mulia + kontak konsisten).
+
 # v4.6.19 — Halaman Publik Privacy Policy & Data Deletion (syarat Meta App Review) — 2026-11-27
 
 **Latar:** kanal Instagram DM untuk ChatBareng sudah siap di sisi API (permission
