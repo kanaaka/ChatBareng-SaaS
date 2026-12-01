@@ -92,6 +92,9 @@ function tenantState(tenantId, slot = 0) {
       // v4.6.20 — alasan kegagalan terakhir, disurfacekan ke /api/wa/status
       // supaya admin tenant melihat penyebabnya, bukan hanya 'failed'.
       lastError: null,
+      // v4.6.21 — penyebab disconnect spesifik ('badSession'), dipakai UI untuk
+      // membedakan logout biasa dari sesi kripto rusak.
+      lastDisconnectReason: null,
       // v4.6.20 — versi WA Web terakhir yang benar-benar diterima dari sumber
       // tepercaya; dipakai isVersionLikelyCurrent() untuk mengklasifikasi 405.
       knownGoodVersion: null,
@@ -485,6 +488,7 @@ async function connectTenant(tenantId, opts = {}) {
         st.isConnecting = false
         st.reconnectAttempts = 0
         st.lastError = null // v4.6.20 — bersihkan alasan gagal setelah pulih
+        st.lastDisconnectReason = null // v4.6.21 — sesi baru, penyebab lama tidak relevan
         resetDecryptFailures(tid, slot) // v4.6.21 — sesi baru, hitungan baru
         try {
           st.phoneNumber = sock.user?.id?.split(':')[0] || null
@@ -571,10 +575,20 @@ async function connectTenant(tenantId, opts = {}) {
           st.reconnectAttempts = 0
           st.connectionState = 'failed'
           st.lastError = 'badSession (HTTP 500) — sesi kripto rusak, perlu scan QR ulang'
+          // Catatan: handleLoggedOut() melakukan broadcast loggedOut di akhir,
+          // jadi broadcast di sini hanya untuk memberi konteks badSession lebih
+          // dulu. Flag disimpan di st supaya getStatusForTenant() tetap bisa
+          // melaporkan penyebab sebenarnya setelah status berubah.
+          st.lastDisconnectReason = 'badSession'
           broadcastWaStatus(st, { badSession: true, code: 500, lastError: st.lastError, qrNeeded: true })
           // handleLoggedOut() = logout + hapus direktori sesi + clear waPhone +
-          // broadcast loggedOut. Persis yang dibutuhkan; tidak perlu duplikasi.
+          // broadcast. Persis yang dibutuhkan; tidak perlu duplikasi.
           await handleLoggedOut(st)
+          // handleLoggedOut menimpa state jadi 'disconnected'; kembalikan ke
+          // 'failed' agar admin melihat kondisi butuh-tindakan, bukan netral.
+          st.connectionState = 'failed'
+          st.lastError = 'badSession (HTTP 500) — sesi kripto rusak, perlu scan QR ulang'
+          broadcastWaStatus(st, { badSession: true, code: 500, qrNeeded: true, lastError: st.lastError })
           return
         }
 
@@ -966,6 +980,9 @@ function getStatusForTenant(tenantId, slot = 0) {
     // v4.6.20 — alasan kegagalan terakhir + penanda versi kedaluwarsa, supaya
     // admin tenant melihat penyebabnya di UI, bukan hanya badge 'failed'.
     lastError: st.lastError || null,
+    // v4.6.21 — penyebab disconnect spesifik, supaya UI bisa membedakan
+    // 'loggedOut' (admin logout) dari 'badSession' (sesi kripto rusak).
+    badSession: st.lastDisconnectReason === 'badSession',
     clientTooOld: st.connectionState === 'failed' && /client too old/i.test(st.lastError || ''),
     disabled: false,
   }
