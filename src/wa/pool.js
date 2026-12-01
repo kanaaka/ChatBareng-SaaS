@@ -26,6 +26,7 @@ const {
   makeCacheableSignalKeyStore,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   Browsers,
   downloadMediaMessage,
   USyncQuery,
@@ -83,6 +84,12 @@ function tenantState(tenantId, slot = 0) {
       connectionState: 'disconnected',
       phoneNumber: null,
       baileysVersion: null,
+      // v4.6.20 — alasan kegagalan terakhir, disurfacekan ke /api/wa/status
+      // supaya admin tenant melihat penyebabnya, bukan hanya 'failed'.
+      lastError: null,
+      // v4.6.20 — versi WA Web terakhir yang benar-benar diterima dari sumber
+      // tepercaya; dipakai isVersionLikelyCurrent() untuk mengklasifikasi 405.
+      knownGoodVersion: null,
       reconnectTimeoutId: null,
       reconnectAttempts: 0,
       isConnecting: false,
@@ -241,6 +248,21 @@ async function connectAllTenants() {
  * (atau TenantNumber.waSessionDir eksplisit). Guard double-connect per-slot.
  * opts.slot default 0 — SEMUA caller lama tidak berubah (zero change §0).
  */
+/**
+ * v4.6.20 — Apakah versi WA Web yang kita pakai kemungkinan sudah mutakhir?
+ *
+ * Dipakai HANYA untuk mengklasifikasi HTTP 405: 405 dari WhatsApp biasanya berarti
+ * "client too old", tapi proxy/gangguan layanan juga bisa memberi 405. Kalau versi
+ * kita terbukti diambil dari sw.js WhatsApp yang live, kita tidak boleh langsung
+ * menyerah — lebih baik retry sebagai error transien.
+ *
+ * @returns {boolean} true bila versi tersimpan berasal dari sumber live.
+ */
+function isVersionLikelyCurrent() {
+  return !!(global.__waWebVersionFromLiveSource && global.__waWebVersionFetchedAt &&
+    Date.now() - global.__waWebVersionFetchedAt < 24 * 60 * 60 * 1000)
+}
+
 async function connectTenant(tenantId, opts = {}) {
   if (config.waDisabled) {
     throw new Error(WA_DISABLED_MSG)
@@ -305,17 +327,97 @@ async function connectTenant(tenantId, opts = {}) {
   const { state, saveCreds } = await useMultiFileAuthState(sessionDir)
   st.saveCreds = saveCreds
 
+  // v4.6.20 — WA Web version resolution (fix outage 2026-12-01, 405 "client too old").
+  //
+  // Baileys punya DUA fungsi versi, dan keduanya beda sumber:
+  //   fetchLatestBaileysVersion() → baca baris ke-7 src/Defaults/index.ts di branch
+  //                                 `master` repo GitHub WhiskeySockets/Baileys.
+  //                                 Sumber ini BASI: terakhir diubah 2026-07-26 dan
+  //                                 masih 1043857760 sampai hari ini.
+  //   fetchLatestWaWebVersion()   → baca `client_revision` di
+  //                                 https://web.whatsapp.com/sw.js (sumber asli WA).
+  //                                 Per 2026-12-01: 1056633114.
+  //
+  // Versi sebelumnya memanggil fetchLatestBaileysVersion() sehingga SELALU dapat
+  // angka kedaluwarsa tanpa error apa pun (tidak ada log yang muncul) — WA lalu
+  // menolak semua connect dengan statusCode 405 dan retry 5x tetap gagal.
+  //
+  // PENTING (v4.6.20b — hasil audit): fetchLatestWaWebVersion() dan
+  // fetchLatestBaileysVersion() di Baileys membungkus seluruh body-nya dengan
+  // try/catch internal dan TIDAK PERNAH reject. Saat fetch gagal mereka
+  // me-resolve { version: baileysVersion, isLatest: false, error } — yaitu
+  // angka HARDCODED basi. Jadi `catch` di sini hanya kena timeout, dan tanpa
+  // pemeriksaan isLatest kita akan menimpa st.baileysVersion yang valid dengan
+  // versi basi. Karena itu setiap hasil WAJIB dicek isLatest-nya.
   let version = st.baileysVersion
-  try {
-    const fetched = await Promise.race([
-      fetchLatestBaileysVersion(),
-      new Promise((_, rej) => setTimeout(() => rej(new Error('version fetch timeout')), 15000)),
-    ])
-    version = fetched.version
-    st.baileysVersion = version
-  } catch (e) {
-    log(tid, 'fetchLatestBaileysVersion gagal, lanjut tanpa version override:', e.message)
+
+  // Helper: race dengan timer yang SELALU dibersihkan (hindari timer menggantung).
+  const withTimeout = (promise, ms, label) => {
+    let timer
+    const timeout = new Promise((_, rej) => {
+      timer = setTimeout(() => rej(new Error(`${label} timeout ${ms}ms`)), ms)
+    })
+    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
   }
+
+  // Sumber 1 — WA Web asli (real-time). Terima hanya bila isLatest=true.
+  let fromWaWeb = false
+  let versionFromGithub = false
+  try {
+    const fetched = await withTimeout(fetchLatestWaWebVersion(), 15000, 'wa-web-version')
+    if (fetched?.isLatest && fetched.version) {
+      version = fetched.version
+      st.baileysVersion = version
+      st.knownGoodVersion = version
+      fromWaWeb = true
+      // v4.6.20 — penanda bahwa versi kita berasal dari sumber live WhatsApp.
+      // isVersionLikelyCurrent() memakainya untuk memutuskan apakah 405 berarti
+      // "client too old" (versi basi) atau gangguan transien.
+      global.__waWebVersionFromLiveSource = true
+      global.__waWebVersionFetchedAt = Date.now()
+    } else {
+      logErr(tid, slot, 'fetchLatestWaWebVersion tidak yakin versi terbaru:', fetched?.error?.message || 'unknown')
+    }
+  } catch (e) {
+    logErr(tid, slot, 'fetchLatestWaWebVersion gagal:', e.message)
+  }
+
+  // Sumber 2 — cadangan GitHub (hanya bila sumber 1 tidak memberi hasil pasti).
+  if (!fromWaWeb) {
+    try {
+      const fallback = await withTimeout(fetchLatestBaileysVersion(), 15000, 'baileys-version')
+      if (fallback?.isLatest && fallback.version) {
+        version = fallback.version
+        st.baileysVersion = version
+        versionFromGithub = true
+        log(tid, slot, 'Versi dari cadangan GitHub:', version.join('.'))
+      } else {
+        logErr(tid, slot, 'fetchLatestBaileysVersion juga tidak yakin; pakai versi tersimpan:', fallback?.error?.message || 'unknown')
+      }
+    } catch (e2) {
+      logErr(tid, slot, 'Semua sumber versi gagal; pakai versi tersimpan/default:', e2.message)
+    }
+  }
+  // v4.6.20b (audit Haiku) — Kalau TIDAK ada sumber yang memberi versi pasti,
+  // kita akan connect dengan versi tersimpan/default yang mungkin sudah basi.
+  // Itu kondisi yang pada 2026-12-01 menghasilkan outage SENYAP: log bersih,
+  // aplikasi mati, dan gejalanya baru terlihat sebagai 405 di lapisan bawah.
+  // Karena itu kondisi ini WAJIB masuk systemLog (bukan cuma logErr) supaya
+  // muncul di halaman log sistem dan bisa ditindaklanjuti sebelum user kena.
+  if (!fromWaWeb && !versionFromGithub && !st.baileysVersion) {
+    void systemLog.logError(
+      'WA versi tidak terverifikasi — semua sumber versi gagal dan tidak ada versi tersimpan. '
+        + 'Koneksi akan memakai default library yang mungkin kedaluwarsa dan berisiko HTTP 405.',
+      { module: 'wa', tenantId: tid, slot }
+    )
+  } else if (!fromWaWeb && !versionFromGithub) {
+    // Ada versi tersimpan, tapi bukan dari sumber live pada percobaan ini.
+    // Tetap catat: ini peringatan dini sebelum outage berikutnya.
+    logErr(tid, slot, 'Versi WA tidak dapat diverifikasi dari sumber live; memakai versi tersimpan:', (version || []).join('.'))
+  }
+  // v4.6.20 — SELALU log versi yang dipakai. Tanpa ini, outage seperti 2026-12-01
+  // tidak terdeteksi karena log bersih padahal versi sudah kedaluwarsa.
+  if (version) log(tid, slot, 'WA Web version:', version.join('.'))
 
   const logger = P({ level: 'warn' })
 
@@ -377,6 +479,7 @@ async function connectTenant(tenantId, opts = {}) {
         st.connectionState = 'open'
         st.isConnecting = false
         st.reconnectAttempts = 0
+        st.lastError = null // v4.6.20 — bersihkan alasan gagal setelah pulih
         try {
           st.phoneNumber = sock.user?.id?.split(':')[0] || null
         } catch {
@@ -402,12 +505,34 @@ async function connectTenant(tenantId, opts = {}) {
           ? lastDisconnect.error.output.statusCode
           : undefined
         const loggedOut = statusCode === DisconnectReason.loggedOut
+        // v4.6.20 — 405 = WA menolak klien di level WebSocket (HTTP upgrade).
+        // Penyebab paling umum: versi WA Web kedaluwarsa (klien dianggap terlalu
+        // tua). Tetapi 405 juga bisa datang dari proxy/gangguan layanan, jadi
+        // jangan melakukan fail-fast buta: anggap terminal HANYA bila versi yang
+        // kita pakai memang lebih rendah dari versi WA Web terkini.
+        //
+        // v4.6.20b (audit): kalau versi kita sudah mutakhir, 405 diperlakukan
+        // sebagai error transien biasa supaya retry tetap berjalan.
+        const clientTooOld = statusCode === 405 && !isVersionLikelyCurrent()
         st.connectionState = 'close'
         log(tid, slot, 'Connection closed, statusCode:', statusCode, 'manualDisconnect:', st.manualDisconnect)
 
         if (loggedOut && !st.manualDisconnect) {
           await handleLoggedOut(st)
           return
+        }
+
+        if (clientTooOld && !st.manualDisconnect) {
+          st.reconnectAttempts = 0
+          st.connectionState = 'failed'
+          st.lastError = 'client too old (HTTP 405) — versi WA Web library kedaluwarsa'
+          broadcastWaStatus(st, { clientTooOld: true, code: 405, lastError: st.lastError })
+          logErr(tid, slot, 'HTTP 405 client too old — retry dihentikan. Versi WA Web harus diperbarui (v4.6.20+).')
+          void systemLog.logError('WA 405 client too old — versi WA Web kedaluwarsa, retry dihentikan', { module: 'wa', tenantId: tid })
+          return
+        }
+        if (statusCode === 405) {
+          logErr(tid, slot, 'HTTP 405 tapi versi kita sudah mutakhir — diperlakukan sebagai error transien, retry dilanjutkan')
         }
 
         if (st.manualDisconnect) {
@@ -795,6 +920,10 @@ function getStatusForTenant(tenantId, slot = 0) {
     state: st.connectionState,
     phoneNumber: st.phoneNumber,
     baileysVersion: st.baileysVersion,
+    // v4.6.20 — alasan kegagalan terakhir + penanda versi kedaluwarsa, supaya
+    // admin tenant melihat penyebabnya di UI, bukan hanya badge 'failed'.
+    lastError: st.lastError || null,
+    clientTooOld: st.connectionState === 'failed' && /client too old/i.test(st.lastError || ''),
     disabled: false,
   }
 }
