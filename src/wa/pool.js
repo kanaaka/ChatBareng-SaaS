@@ -26,6 +26,7 @@ const {
   makeCacheableSignalKeyStore,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   Browsers,
   downloadMediaMessage,
   USyncQuery,
@@ -305,17 +306,49 @@ async function connectTenant(tenantId, opts = {}) {
   const { state, saveCreds } = await useMultiFileAuthState(sessionDir)
   st.saveCreds = saveCreds
 
+  // v4.6.20 — WA Web version resolution (fix outage 2026-12-01, 405 "client too old").
+  //
+  // Baileys punya DUA fungsi versi, dan keduanya beda sumber:
+  //   fetchLatestBaileysVersion() → baca baris ke-7 src/Defaults/index.ts di branch
+  //                                 `master` repo GitHub WhiskeySockets/Baileys.
+  //                                 Sumber ini BASI: terakhir diubah 2026-07-26 dan
+  //                                 masih 1043857760 sampai hari ini.
+  //   fetchLatestWaWebVersion()   → baca `client_revision` di
+  //                                 https://web.whatsapp.com/sw.js (sumber asli WA).
+  //                                 Per 2026-12-01: 1056633114.
+  //
+  // Versi sebelumnya memanggil fetchLatestBaileysVersion() sehingga SELALU dapat
+  // angka kedaluwarsa tanpa error apa pun (tidak ada log yang muncul) — WA lalu
+  // menolak semua connect dengan statusCode 405 dan retry 5x tetap gagal.
+  // Urutan sekarang: WA Web (real-time) → GitHub (cadangan) → default library.
   let version = st.baileysVersion
   try {
     const fetched = await Promise.race([
-      fetchLatestBaileysVersion(),
+      fetchLatestWaWebVersion(),
       new Promise((_, rej) => setTimeout(() => rej(new Error('version fetch timeout')), 15000)),
     ])
     version = fetched.version
     st.baileysVersion = version
+    if (!fetched.isLatest) {
+      logErr(tid, slot, 'fetchLatestWaWebVersion tidak yakin versi terbaru:', fetched.error?.message || 'unknown')
+    }
   } catch (e) {
-    log(tid, 'fetchLatestBaileysVersion gagal, lanjut tanpa version override:', e.message)
+    logErr(tid, slot, 'fetchLatestWaWebVersion gagal, coba cadangan fetchLatestBaileysVersion:', e.message)
+    try {
+      const fallback = await Promise.race([
+        fetchLatestBaileysVersion(),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('version fetch timeout')), 15000)),
+      ])
+      version = fallback.version
+      st.baileysVersion = version
+      log(tid, slot, 'Versi dari cadangan GitHub (mungkin basi):', version.join('.'))
+    } catch (e2) {
+      logErr(tid, slot, 'Semua sumber versi gagal, pakai st/default:', e2.message)
+    }
   }
+  // v4.6.20 — SELALU log versi yang dipakai. Tanpa ini, outage seperti 2026-12-01
+  // tidak terdeteksi karena log bersih padahal versi sudah kedaluwarsa.
+  if (version) log(tid, slot, 'WA Web version:', version.join('.'))
 
   const logger = P({ level: 'warn' })
 
@@ -402,11 +435,25 @@ async function connectTenant(tenantId, opts = {}) {
           ? lastDisconnect.error.output.statusCode
           : undefined
         const loggedOut = statusCode === DisconnectReason.loggedOut
+        // v4.6.20 — 405 = WA menolak klien karena versi WA Web kedaluwarsa
+        // ("client too old"). Ini PENOLAKAN PERMANEN: retry 5x hanya menambah
+        // beban penalti dan tidak akan pernah berhasil. Gagal cepat + beri tahu.
+        const clientTooOld = statusCode === 405
         st.connectionState = 'close'
         log(tid, slot, 'Connection closed, statusCode:', statusCode, 'manualDisconnect:', st.manualDisconnect)
 
         if (loggedOut && !st.manualDisconnect) {
           await handleLoggedOut(st)
+          return
+        }
+
+        if (clientTooOld && !st.manualDisconnect) {
+          st.reconnectAttempts = 0
+          st.connectionState = 'failed'
+          st.lastError = 'client too old (HTTP 405) — versi WA Web library kedaluwarsa'
+          broadcastWaStatus(st, { clientTooOld: true, code: 405 })
+          logErr(tid, slot, 'HTTP 405 client too old — retry dihentikan. Versi WA Web harus diperbarui (v4.6.20+).')
+          void systemLog.logError('WA 405 client too old — versi WA Web kedaluwarsa, retry dihentikan', { module: 'wa', tenantId: tid })
           return
         }
 

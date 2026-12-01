@@ -123,8 +123,16 @@
               </button>
               <button v-if="s.status?.qrNeeded" @click="fetchQRSlot(s)" class="px-3 py-1.5 bg-gray-100 text-gray-700 rounded-lg text-sm hover:bg-gray-200">Refresh QR</button>
               <!-- v3.9.4 — tombol logout per nomor kembali (QA #1): POST /api/wa/logout
-                   per-slot — beda dgn reconnect (reconnect TIDAK menghapus sesi) -->
-              <button v-if="s.status?.connected" @click="logoutSlot(s)" class="px-3 py-1.5 bg-orange-100 text-orange-700 rounded-lg text-sm hover:bg-orange-200">Logout WA</button>
+                   per-slot — beda dgn reconnect (reconnect TIDAK menghapus sesi)
+                   v4.6.20 — syarat v-if DIPERBAIKI. Sebelumnya hanya `connected`, sehingga
+                   tombol justru HILANG saat paling dibutuhkan (reconnecting/failed akibat
+                   HTTP 405 "client too old"). Reconnect tidak menghapus sesi, jadi tombol
+                   reset sesi harus selalu tersedia kecuali saat socket sedang connect. -->
+              <button
+                v-if="showResetButton(s)"
+                @click="logoutSlot(s)"
+                class="px-3 py-1.5 bg-orange-100 text-orange-700 rounded-lg text-sm hover:bg-orange-200"
+              >Reset Sesi WA</button>
               <button
                 v-if="s.slot !== 0"
                 @click="removeSlot(s)"
@@ -498,7 +506,22 @@ async function setWaMode(mode) {
   }
 }
 
-// v3.9.4 — logout WhatsApp per slot (QA #1): hapus sesi nomor itu (QR rescan),
+// v4.6.20 — tombol Reset Sesi WA harus muncul di SEMUA status kecuali sedang
+// connect aktif. Kasus nyata 2026-12-01: tenant stuck di `reconnecting`/`failed`
+// akibat HTTP 405 (versi WA Web kedaluwarsa) — justru kondisi yang butuh reset,
+// tapi tombol lama (`v-if="connected"`) malah menyembunyikannya.
+function showResetButton(s) {
+  const st = s.status || {}
+  if (st.connected) return true // tetap boleh logout saat normal
+  if (st.qrNeeded) return true // sesi rusak, QR menggantung
+  if (st.clientTooOld) return true // 405 — sesi lama, perlu reset setelah versi diperbaiki
+  if (st.reconnecting) return true // stuck retry — persis kasus outage
+  if (st.failed) return true // retry habis
+  // `connecting` sementara → tahan agar tidak memotong handshake
+  return false
+}
+
+// v4.6.20 — logout WhatsApp per slot (QA #1): hapus sesi nomor itu (QR rescan),
 // slot & kuota TETAP ADA — beda dgn "Hapus Nomor" (slot ikut dilepas).
 async function logoutSlot(s) {
   const ok = await confirmAction({
