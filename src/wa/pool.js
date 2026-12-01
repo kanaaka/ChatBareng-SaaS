@@ -566,11 +566,49 @@ async function connectTenant(tenantId, opts = {}) {
         // Karena itu badSession diperlakukan seperti loggedOut: sesi dihapus dan
         // QR diminta ulang, bukan retry 5x yang hanya menyembunyikan masalah.
         const badSession = statusCode === DisconnectReason.badSession
-        if (badSession && !st.manualDisconnect) {
+        // ═══ v4.6.21 — 500 TIDAK SELALU badSession ═══
+        //
+        // Baileys (Utils/generics.js:292) memetakan stream error ke:
+        //   const statusCode = +(node.attrs.code || CODE_MAP[reason] || DisconnectReason.badSession)
+        // Jadi SETIAP stream error tanpa atribut `code` yang tidak ada di CODE_MAP
+        // jatuh ke 500. Diukur langsung terhadap fungsi aslinya:
+        //   tag=connectionClosed tanpa kode -> 500
+        //   tag tak dikenal tanpa kode      -> 500
+        // 'connectionClosed' adalah disconnect normal sehari-hari. Kalau angka 500
+        // dipercaya begitu saja, setiap disconnect biasa akan MENGHAPUS direktori
+        // sesi dan memaksa admin scan QR ulang — jauh lebih merusak daripada bug
+        // yang mau diperbaiki.
+        //
+        // Karena itu 500 hanya dianggap badSession bila ada bukti eksplisit dari
+        // server. Boom membawa node aslinya di `data` (socket.js:795 / :800).
+        const errData = lastDisconnect?.error?.data
+        const rawReasonTag = errData?.tag || null
+        const explicitCode = errData?.attrs?.code != null ? Number(errData.attrs.code) : null
+        const rawReasonAttr = errData?.reason != null ? Number(errData.reason) : null
+        // Dua jalur Baileys yang sama-sama membawa bukti eksplisit:
+        //   stream:error -> data = reasonNode, node.tag === 'badSession'
+        //   CB:failure   -> data = node.attrs, attrs.reason = kode numerik
+        const isRealBadSession
+          = statusCode === DisconnectReason.badSession
+            && (rawReasonTag === 'badSession'
+              || explicitCode === DisconnectReason.badSession
+              || rawReasonAttr === DisconnectReason.badSession)
+
+        // 500 tanpa bukti = kemungkinan besar fallback. Perlakukan transien.
+        if (badSession && !isRealBadSession) {
+          logErr(tid, slot, `statusCode 500 tanpa bukti badSession (tag=${rawReasonTag || '-'}) — dianggap transien, reconnect`)
+          void systemLog.logWarn(
+            `WA close 500 tanpa tag badSession di tenant ${tid} slot ${slot} (tag: ${rawReasonTag || 'null'}). `
+              + 'Diperlakukan sebagai disconnect transien, sesi TIDAK dihapus.',
+            { module: 'wa', tenantId: tid, meta: { slot, rawReasonTag, explicitCode } }
+          )
+        }
+
+        if (isRealBadSession && !st.manualDisconnect) {
           logErr(tid, slot, 'HTTP 500 badSession — sesi kripto rusak. Reconnect tidak akan memulihkan; sesi dihapus & QR diminta ulang.')
           void systemLog.logError(
-            'WA badSession (500) — sesi kripto rusak, inbound akan mati walau status tampak Connected. Sesi dihapus, perlu scan QR ulang.',
-            { module: 'wa', tenantId: tid, slot }
+            `WA badSession (500) di tenant ${tid} slot ${slot} — sesi kripto rusak, inbound akan mati walau status tampak Connected. Sesi dihapus, perlu scan QR ulang.`,
+            { module: 'wa', tenantId: tid, meta: { slot } }
           )
           st.reconnectAttempts = 0
           st.connectionState = 'failed'
@@ -1326,6 +1364,14 @@ const DECRYPT_FAILURE_ALERT_THRESHOLD = 3
 const CIPHERTEXT_STUB_TYPE = 2
 
 /**
+ * v4.6.21 — Reason stub CIPHERTEXT untuk pesan yang datang tanpa enkripsi
+ * (iklan CTWA / placeholder multi-device). Sesi Signal SEHAT; Baileys hanya
+ * minta versi aslinya ke HP. Nilai diambil dari
+ * node_modules/@whiskeysockets/baileys/lib/Utils/decode-wa-message.js:28.
+ */
+const NO_MESSAGE_FOUND_ERROR_TEXT = 'Message absent from node'
+
+/**
  * v4.6.21 — Hitung kegagalan dekripsi per (tenant, slot) sejak connect terakhir.
  * Dipakai untuk meng-escalate ke systemLog setelah melewati ambang, supaya sesi
  * kripto yang rusak tidak lagi lolos sebagai "Connected" tanpa jejak.
@@ -1374,13 +1420,33 @@ async function shouldPersistIncomingMessage(tenantId, msg, inboxSlot, opts = {})
   const isCiphertextStub = msg?.messageStubType === CIPHERTEXT_STUB_TYPE
   if (isCiphertextStub) {
     const reason = (msg.messageStubParameters && msg.messageStubParameters[0]) || 'unknown'
+    // ═══ v4.6.21 — tidak semua CIPHERTEXT berarti sesi rusak ═══
+    //
+    // Baileys memakai stub CIPHERTEXT untuk dua hal yang sangat berbeda:
+    //
+    //  a) Dekripsi GAGAL — 'Bad MAC', 'No matching sessions found for message',
+    //     'No session record', 'Key used already or never filled'.
+    //     Ini benar-benar tanda sesi Signal tidak sinkron.
+    //
+    //  b) Pesan datang TANPA enkripsi, lalu Baileys minta versi aslinya ke HP
+    //     lewat placeholder resend (decode-wa-message.js:304,
+    //     messages-recv.js:1304). Reason-nya 'Message absent from node' — khas
+    //     pesan iklan CTWA dan placeholder multi-device. Sesi SEHAT.
+    //
+    // Menghitung (b) sebagai kerusakan akan memicu alarm palsu hanya karena
+    // masuk 3 pesan iklan. Jadi hanya (a) yang dihitung.
+    if (reason === NO_MESSAGE_FOUND_ERROR_TEXT) {
+      log(tid, inboxSlot, `[v4.6.21] placeholder resend dari ${waId} (sesi sehat, bukan kerusakan) — dilewati`)
+      return null
+    }
+
     const count = noteDecryptFailure(tenantId, inboxSlot, reason)
     logErr(tid, inboxSlot, `[v4.6.21] pesan masuk GAGAL didekripsi (stub CIPHERTEXT) dari ${waId}: ${reason} — total ${count} sejak connect`)
     if (count === DECRYPT_FAILURE_ALERT_THRESHOLD) {
       void systemLog.logError(
         `WA sesi kripto kemungkinan RUSAK — ${count} pesan masuk gagal didekripsi di tenant ${tid} slot ${inboxSlot}. `
           + `Inbound akan tampak mati walau status Connected. Perlu scan QR ulang (logout sesi).`,
-        { module: 'wa', tenantId: tid, slot: inboxSlot }
+        { module: 'wa', tenantId: tid, meta: { slot: inboxSlot, firstReason: reason } }
       )
     }
     return null
