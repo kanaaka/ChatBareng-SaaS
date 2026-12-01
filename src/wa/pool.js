@@ -362,6 +362,7 @@ async function connectTenant(tenantId, opts = {}) {
 
   // Sumber 1 — WA Web asli (real-time). Terima hanya bila isLatest=true.
   let fromWaWeb = false
+  let versionFromGithub = false
   try {
     const fetched = await withTimeout(fetchLatestWaWebVersion(), 15000, 'wa-web-version')
     if (fetched?.isLatest && fetched.version) {
@@ -388,6 +389,7 @@ async function connectTenant(tenantId, opts = {}) {
       if (fallback?.isLatest && fallback.version) {
         version = fallback.version
         st.baileysVersion = version
+        versionFromGithub = true
         log(tid, slot, 'Versi dari cadangan GitHub:', version.join('.'))
       } else {
         logErr(tid, slot, 'fetchLatestBaileysVersion juga tidak yakin; pakai versi tersimpan:', fallback?.error?.message || 'unknown')
@@ -395,6 +397,23 @@ async function connectTenant(tenantId, opts = {}) {
     } catch (e2) {
       logErr(tid, slot, 'Semua sumber versi gagal; pakai versi tersimpan/default:', e2.message)
     }
+  }
+  // v4.6.20b (audit Haiku) — Kalau TIDAK ada sumber yang memberi versi pasti,
+  // kita akan connect dengan versi tersimpan/default yang mungkin sudah basi.
+  // Itu kondisi yang pada 2026-12-01 menghasilkan outage SENYAP: log bersih,
+  // aplikasi mati, dan gejalanya baru terlihat sebagai 405 di lapisan bawah.
+  // Karena itu kondisi ini WAJIB masuk systemLog (bukan cuma logErr) supaya
+  // muncul di halaman log sistem dan bisa ditindaklanjuti sebelum user kena.
+  if (!fromWaWeb && !versionFromGithub && !st.baileysVersion) {
+    void systemLog.logError(
+      'WA versi tidak terverifikasi — semua sumber versi gagal dan tidak ada versi tersimpan. '
+        + 'Koneksi akan memakai default library yang mungkin kedaluwarsa dan berisiko HTTP 405.',
+      { module: 'wa', tenantId: tid, slot }
+    )
+  } else if (!fromWaWeb && !versionFromGithub) {
+    // Ada versi tersimpan, tapi bukan dari sumber live pada percobaan ini.
+    // Tetap catat: ini peringatan dini sebelum outage berikutnya.
+    logErr(tid, slot, 'Versi WA tidak dapat diverifikasi dari sumber live; memakai versi tersimpan:', (version || []).join('.'))
   }
   // v4.6.20 — SELALU log versi yang dipakai. Tanpa ini, outage seperti 2026-12-01
   // tidak terdeteksi karena log bersih padahal versi sudah kedaluwarsa.
