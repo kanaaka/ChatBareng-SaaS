@@ -506,19 +506,26 @@ async function setWaMode(mode) {
   }
 }
 
-// v4.6.20 — tombol Reset Sesi WA harus muncul di SEMUA status kecuali sedang
-// connect aktif. Kasus nyata 2026-12-01: tenant stuck di `reconnecting`/`failed`
-// akibat HTTP 405 (versi WA Web kedaluwarsa) — justru kondisi yang butuh reset,
-// tapi tombol lama (`v-if="connected"`) malah menyembunyikannya.
+// v4.6.20 — tombol Reset Sesi WA harus muncul di SEMUA status kecuali saat
+// socket sedang melakukan handshake. Kasus nyata 2026-12-01: tenant stuck di
+// `reconnecting`/`failed` akibat HTTP 405 (versi WA Web kedaluwarsa) — justru
+// kondisi yang butuh reset, tapi tombol lama (`v-if="connected"`) malah
+// menyembunyikannya.
+//
+// PENTING: payload /api/wa/status & event wa_status hanya membawa
+//   { connected, qrNeeded, state, phoneNumber, slot }
+// (lihat broadcastWaStatus & getStatusForTenant di src/wa/pool.js).
+// Flag `reconnecting`/`failed`/`clientTooOld` TIDAK ada di payload — sumber
+// kebenaran status adalah string `state`. Jangan cek boolean yang tidak dikirim.
+const RESET_HIDDEN_STATES = ['connecting', 'open', 'qr', 'disabled']
+
 function showResetButton(s) {
   const st = s.status || {}
-  if (st.connected) return true // tetap boleh logout saat normal
-  if (st.qrNeeded) return true // sesi rusak, QR menggantung
-  if (st.clientTooOld) return true // 405 — sesi lama, perlu reset setelah versi diperbaiki
-  if (st.reconnecting) return true // stuck retry — persis kasus outage
-  if (st.failed) return true // retry habis
-  // `connecting` sementara → tahan agar tidak memotong handshake
-  return false
+  if (st.disabled) return false // WA_DISABLED=1 — tidak ada socket sama sekali
+  const state = st.state || (st.connected ? 'open' : 'disconnected')
+  // `connecting` & `open` = socket hidup; `qr` = sudah ada QR menggantung untuk
+  // di-scan, reset justru menghapus peluang pairing. Sisanya butuh reset.
+  return !RESET_HIDDEN_STATES.includes(state)
 }
 
 // v4.6.20 — logout WhatsApp per slot (QA #1): hapus sesi nomor itu (QR rescan),
