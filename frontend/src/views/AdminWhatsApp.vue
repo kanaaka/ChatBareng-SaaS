@@ -132,7 +132,7 @@
                 v-if="showResetButton(s)"
                 @click="logoutSlot(s)"
                 class="px-3 py-1.5 bg-orange-100 text-orange-700 rounded-lg text-sm hover:bg-orange-200"
-              >Reset Sesi WA</button>
+              >{{ resetButtonLabel(s) }}</button>
               <button
                 v-if="s.slot !== 0"
                 @click="removeSlot(s)"
@@ -506,26 +506,35 @@ async function setWaMode(mode) {
   }
 }
 
-// v4.6.20 — tombol Reset Sesi WA harus muncul di SEMUA status kecuali saat
-// socket sedang melakukan handshake. Kasus nyata 2026-12-01: tenant stuck di
-// `reconnecting`/`failed` akibat HTTP 405 (versi WA Web kedaluwarsa) — justru
-// kondisi yang butuh reset, tapi tombol lama (`v-if="connected"`) malah
-// menyembunyikannya.
+// v4.6.20 — tombol reset/logout harus muncul di SEMUA status kecuali saat
+// socket sedang melakukan handshake atau QR sudah menunggu di-scan. Kasus nyata
+// 2026-12-01: tenant stuck di `reconnecting`/`failed` akibat HTTP 405 (versi WA
+// Web kedaluwarsa) — justru kondisi yang butuh reset, tapi tombol lama
+// (`v-if="connected"`) malah menyembunyikannya.
 //
 // PENTING: payload /api/wa/status & event wa_status hanya membawa
-//   { connected, qrNeeded, state, phoneNumber, slot }
+//   { connected, qrNeeded, state, phoneNumber, baileysVersion, slot, disabled }
 // (lihat broadcastWaStatus & getStatusForTenant di src/wa/pool.js).
 // Flag `reconnecting`/`failed`/`clientTooOld` TIDAK ada di payload — sumber
 // kebenaran status adalah string `state`. Jangan cek boolean yang tidak dikirim.
-const RESET_HIDDEN_STATES = ['connecting', 'open', 'qr', 'disabled']
+//
+// v4.6.20b (audit): state `open` TIDAK disembunyikan. Saat connected, admin tetap
+// butuh logout/ganti nomor — khususnya Slot 0 yang tidak punya tombol "Hapus
+// Nomor". Menyembunyikannya di `open` akan meregresi QA #1 (v3.9.4).
+const RESET_HIDDEN_STATES = ['connecting', 'qr', 'disabled']
 
 function showResetButton(s) {
   const st = s.status || {}
   if (st.disabled) return false // WA_DISABLED=1 — tidak ada socket sama sekali
   const state = st.state || (st.connected ? 'open' : 'disconnected')
-  // `connecting` & `open` = socket hidup; `qr` = sudah ada QR menggantung untuk
-  // di-scan, reset justru menghapus peluang pairing. Sisanya butuh reset.
   return !RESET_HIDDEN_STATES.includes(state)
+}
+
+// v4.6.20 — label tombol menyesuaikan konteks: saat connected ini "logout",
+// saat bermasalah ini "reset sesi". Aksi backend-nya sama (hapus sesi + QR ulang).
+function resetButtonLabel(s) {
+  const state = (s.status || {}).state
+  return state === 'open' || (s.status || {}).connected ? 'Logout WA' : 'Reset Sesi WA'
 }
 
 // v4.6.20 — logout WhatsApp per slot (QA #1): hapus sesi nomor itu (QR rescan),
