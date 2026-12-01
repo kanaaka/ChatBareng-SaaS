@@ -7,11 +7,6 @@ const broadcast = require('../socket/broadcast')
 const queue = require('../socket/queue')
 // v3.4 — kuota kontak per-tenant (spec §4)
 const plans = require('../services/plans')
-// v4.6.21 — systemLog dipakai di dua tempat (reopen start-chat unbind assignment
-// lama, baris ~810 dan ~904) tapi modul ini belum pernah me-require-nya.
-// Akibatnya ReferenceError: systemLog is not defined setiap kali admin membuka
-// chat dari halaman Kontak, dan operasi reopen gagal tanpa jejak di log sistem.
-const systemLog = require('../services/systemLog')
 // v3.7 — anti-duplicate re-link kontak orphan (helper shared C1–C4)
 const { relinkOrphanContact } = require('../utils/contactRelink')
 
@@ -816,7 +811,7 @@ router.post('/:id/open', ...rt, async (req, res) => {
             tenantId: req.tenantId,
             module: 'chat',
             meta: { chatId: chat.id, previousAssigneeId, reopenedCount, initiatedBy: req.user.id },
-          }).catch(() => {})
+          })
         }
         broadcast.emitToTenant(req.tenantId, 'chat_update', { chatId: chat.id, status: 'open', resolvedAt: null, assignedTo: null })
       }
@@ -910,7 +905,7 @@ router.post('/:id/open', ...rt, async (req, res) => {
           tenantId: req.tenantId,
           module: 'chat',
           meta: { chatId: chat.id, previousAssigneeId, reopenedCount, initiatedBy: req.user.id },
-        }).catch(() => {})
+        })
       }
       broadcast.emitToTenant(req.tenantId, 'chat_update', { chatId: chat.id, status: 'open', resolvedAt: null, assignedTo: null })
     }
