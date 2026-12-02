@@ -811,7 +811,7 @@ router.post('/:id/open', ...rt, async (req, res) => {
             tenantId: req.tenantId,
             module: 'chat',
             meta: { chatId: chat.id, previousAssigneeId, reopenedCount, initiatedBy: req.user.id },
-          }).catch(() => {})
+          })
         }
         broadcast.emitToTenant(req.tenantId, 'chat_update', { chatId: chat.id, status: 'open', resolvedAt: null, assignedTo: null })
       }
@@ -905,7 +905,7 @@ router.post('/:id/open', ...rt, async (req, res) => {
           tenantId: req.tenantId,
           module: 'chat',
           meta: { chatId: chat.id, previousAssigneeId, reopenedCount, initiatedBy: req.user.id },
-        }).catch(() => {})
+        })
       }
       broadcast.emitToTenant(req.tenantId, 'chat_update', { chatId: chat.id, status: 'open', resolvedAt: null, assignedTo: null })
     }
