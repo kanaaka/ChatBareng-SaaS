@@ -50,6 +50,11 @@ const { relinkOrphanContact } = require('../utils/contactRelink')
 // utk tenant 1 nomor (spec §0 HARD RULE).
 const pool = new Map()
 
+// v4.6.21 — penghitung kegagalan dekripsi per (tenant, slot) untuk sesi berjalan.
+// Dipakai mendeteksi sesi kripto rusak (badSession) yang tidak terlihat dari
+// status connection: socket terbuka, tapi semua pesan masuk gagal dibaca.
+const decryptFailureCounts = new Map()
+
 const WA_NOT_CONNECTED_MSG = 'WhatsApp belum terhubung untuk tenant ini'
 const WA_DISABLED_MSG = 'WhatsApp disabled (WA_DISABLED=1) — fitur WA mati di fase 1'
 
@@ -87,6 +92,9 @@ function tenantState(tenantId, slot = 0) {
       // v4.6.20 — alasan kegagalan terakhir, disurfacekan ke /api/wa/status
       // supaya admin tenant melihat penyebabnya, bukan hanya 'failed'.
       lastError: null,
+      // v4.6.21 — penyebab disconnect spesifik ('badSession'), dipakai UI untuk
+      // membedakan logout biasa dari sesi kripto rusak.
+      lastDisconnectReason: null,
       // v4.6.20 — versi WA Web terakhir yang benar-benar diterima dari sumber
       // tepercaya; dipakai isVersionLikelyCurrent() untuk mengklasifikasi 405.
       knownGoodVersion: null,
@@ -480,6 +488,8 @@ async function connectTenant(tenantId, opts = {}) {
         st.isConnecting = false
         st.reconnectAttempts = 0
         st.lastError = null // v4.6.20 — bersihkan alasan gagal setelah pulih
+        st.lastDisconnectReason = null // v4.6.21 — sesi baru, penyebab lama tidak relevan
+        resetDecryptFailures(tid, slot) // v4.6.21 — sesi baru, hitungan baru
         try {
           st.phoneNumber = sock.user?.id?.split(':')[0] || null
         } catch {
@@ -533,6 +543,91 @@ async function connectTenant(tenantId, opts = {}) {
         }
         if (statusCode === 405) {
           logErr(tid, slot, 'HTTP 405 tapi versi kita sudah mutakhir — diperlakukan sebagai error transien, retry dilanjutkan')
+        }
+
+        // ═══ v4.6.21 — badSession (500): sesi kripto Signal RUSAK ═══
+        //
+        // Kasus nyata 2026-12-01 (tenant-10 slot-1, nomor 26888): server WA
+        // menutup koneksi dengan statusCode 500. Aplikasi lalu reconnect, socket
+        // terbuka, status tampil "Connected" — TAPI sesi Signal di dalamnya sudah
+        // rusak. Akibatnya setiap pesan masuk gagal didekripsi:
+        //     Session error: Error: Bad MAC
+        //     MessageCounterError: Key used already or never filled
+        //     No matching sessions found for message
+        // Pesan-pesan itu DIBUANG di lapisan Baileys, sebelum sempat menyentuh
+        // handler kita — jadi log aplikasi tampak bersih sementara inbound mati
+        // total. Outbound tetap jalan (kita punya key untuk encrypt).
+        //
+        // Gejalanya sangat menyesatkan: admin melihat "Connected" hijau padahal
+        // pelanggan tidak bisa masuk sama sekali. Satu-satunya obat adalah
+        // membangun ulang sesi dari nol (logout + scan QR), karena key yang
+        // bertabrakan tidak bisa "diperbaiki" dengan reconnect.
+        //
+        // Karena itu badSession diperlakukan seperti loggedOut: sesi dihapus dan
+        // QR diminta ulang, bukan retry 5x yang hanya menyembunyikan masalah.
+        const badSession = statusCode === DisconnectReason.badSession
+        // ═══ v4.6.21 — 500 TIDAK SELALU badSession ═══
+        //
+        // Baileys (Utils/generics.js:292) memetakan stream error ke:
+        //   const statusCode = +(node.attrs.code || CODE_MAP[reason] || DisconnectReason.badSession)
+        // Jadi SETIAP stream error tanpa atribut `code` yang tidak ada di CODE_MAP
+        // jatuh ke 500. Diukur langsung terhadap fungsi aslinya:
+        //   tag=connectionClosed tanpa kode -> 500
+        //   tag tak dikenal tanpa kode      -> 500
+        // 'connectionClosed' adalah disconnect normal sehari-hari. Kalau angka 500
+        // dipercaya begitu saja, setiap disconnect biasa akan MENGHAPUS direktori
+        // sesi dan memaksa admin scan QR ulang — jauh lebih merusak daripada bug
+        // yang mau diperbaiki.
+        //
+        // Karena itu 500 hanya dianggap badSession bila ada bukti eksplisit dari
+        // server. Boom membawa node aslinya di `data` (socket.js:795 / :800).
+        const errData = lastDisconnect?.error?.data
+        const rawReasonTag = errData?.tag || null
+        const explicitCode = errData?.attrs?.code != null ? Number(errData.attrs.code) : null
+        const rawReasonAttr = errData?.reason != null ? Number(errData.reason) : null
+        // Dua jalur Baileys yang sama-sama membawa bukti eksplisit:
+        //   stream:error -> data = reasonNode, node.tag === 'badSession'
+        //   CB:failure   -> data = node.attrs, attrs.reason = kode numerik
+        const isRealBadSession
+          = statusCode === DisconnectReason.badSession
+            && (rawReasonTag === 'badSession'
+              || explicitCode === DisconnectReason.badSession
+              || rawReasonAttr === DisconnectReason.badSession)
+
+        // 500 tanpa bukti = kemungkinan besar fallback. Perlakukan transien.
+        if (badSession && !isRealBadSession) {
+          logErr(tid, slot, `statusCode 500 tanpa bukti badSession (tag=${rawReasonTag || '-'}) — dianggap transien, reconnect`)
+          void systemLog.logWarn(
+            `WA close 500 tanpa tag badSession di tenant ${tid} slot ${slot} (tag: ${rawReasonTag || 'null'}). `
+              + 'Diperlakukan sebagai disconnect transien, sesi TIDAK dihapus.',
+            { module: 'wa', tenantId: tid, meta: { slot, rawReasonTag, explicitCode } }
+          )
+        }
+
+        if (isRealBadSession && !st.manualDisconnect) {
+          logErr(tid, slot, 'HTTP 500 badSession — sesi kripto rusak. Reconnect tidak akan memulihkan; sesi dihapus & QR diminta ulang.')
+          void systemLog.logError(
+            `WA badSession (500) di tenant ${tid} slot ${slot} — sesi kripto rusak, inbound akan mati walau status tampak Connected. Sesi dihapus, perlu scan QR ulang.`,
+            { module: 'wa', tenantId: tid, meta: { slot } }
+          )
+          st.reconnectAttempts = 0
+          st.connectionState = 'failed'
+          st.lastError = 'badSession (HTTP 500) — sesi kripto rusak, perlu scan QR ulang'
+          // Catatan: handleLoggedOut() melakukan broadcast loggedOut di akhir,
+          // jadi broadcast di sini hanya untuk memberi konteks badSession lebih
+          // dulu. Flag disimpan di st supaya getStatusForTenant() tetap bisa
+          // melaporkan penyebab sebenarnya setelah status berubah.
+          st.lastDisconnectReason = 'badSession'
+          broadcastWaStatus(st, { badSession: true, code: 500, lastError: st.lastError, qrNeeded: true })
+          // handleLoggedOut() = logout + hapus direktori sesi + clear waPhone +
+          // broadcast. Persis yang dibutuhkan; tidak perlu duplikasi.
+          await handleLoggedOut(st)
+          // handleLoggedOut menimpa state jadi 'disconnected'; kembalikan ke
+          // 'failed' agar admin melihat kondisi butuh-tindakan, bukan netral.
+          st.connectionState = 'failed'
+          st.lastError = 'badSession (HTTP 500) — sesi kripto rusak, perlu scan QR ulang'
+          broadcastWaStatus(st, { badSession: true, code: 500, qrNeeded: true, lastError: st.lastError })
+          return
         }
 
         if (st.manualDisconnect) {
@@ -923,6 +1018,9 @@ function getStatusForTenant(tenantId, slot = 0) {
     // v4.6.20 — alasan kegagalan terakhir + penanda versi kedaluwarsa, supaya
     // admin tenant melihat penyebabnya di UI, bukan hanya badge 'failed'.
     lastError: st.lastError || null,
+    // v4.6.21 — penyebab disconnect spesifik, supaya UI bisa membedakan
+    // 'loggedOut' (admin logout) dari 'badSession' (sesi kripto rusak).
+    badSession: st.lastDisconnectReason === 'badSession',
     clientTooOld: st.connectionState === 'failed' && /client too old/i.test(st.lastError || ''),
     disabled: false,
   }
@@ -1251,12 +1349,108 @@ async function liftChatBadgeOnHiddenInbound(tid, waId, key, inboxSlot, reason) {
   }
 }
 
+/**
+ * v4.6.21 — Ambang jumlah kegagalan dekripsi sebelum dianggap sesi rusak.
+ * Satu-dua kegagalan bisa terjadi karena pesan benar-benar rusak di jaringan;
+ * tiga dalam satu sesi sudah cukup untuk menyimpulkan key tidak sinkron.
+ */
+const DECRYPT_FAILURE_ALERT_THRESHOLD = 3
+
+/**
+ * v4.6.21 — StubType.CIPHERTEXT dari protobuf WhatsApp (proto.WebMessageInfo).
+ * Dipakai Baileys menandai pesan yang gagal didekripsi. Nilainya stabil di
+ * protobuf WA; didefinisikan lokal agar tidak perlu meng-import protobuf penuh.
+ */
+const CIPHERTEXT_STUB_TYPE = 2
+
+/**
+ * v4.6.21 — Reason stub CIPHERTEXT untuk pesan yang datang tanpa enkripsi
+ * (iklan CTWA / placeholder multi-device). Sesi Signal SEHAT; Baileys hanya
+ * minta versi aslinya ke HP. Nilai diambil dari
+ * node_modules/@whiskeysockets/baileys/lib/Utils/decode-wa-message.js:28.
+ */
+const NO_MESSAGE_FOUND_ERROR_TEXT = 'Message absent from node'
+
+/**
+ * v4.6.21 — Hitung kegagalan dekripsi per (tenant, slot) sejak connect terakhir.
+ * Dipakai untuk meng-escalate ke systemLog setelah melewati ambang, supaya sesi
+ * kripto yang rusak tidak lagi lolos sebagai "Connected" tanpa jejak.
+ *
+ * @returns {number} jumlah kumulatif kegagalan pada sesi berjalan.
+ */
+function noteDecryptFailure(tenantId, slot, reason) {
+  const key = slotKey(tenantId, slot)
+  let rec = decryptFailureCounts.get(key)
+  if (!rec) {
+    rec = { count: 0, firstReason: reason, firstAt: Date.now() }
+    decryptFailureCounts.set(key, rec)
+  }
+  rec.count += 1
+  return rec.count
+}
+
+/** Reset penghitung saat connect berhasil (sesi baru = hitungan baru). */
+function resetDecryptFailures(tenantId, slot) {
+  decryptFailureCounts.delete(slotKey(tenantId, slot))
+}
+
 async function shouldPersistIncomingMessage(tenantId, msg, inboxSlot, opts = {}) {
   const tid = Number(tenantId)
   const key = msg?.key
   const waId = key?.remoteJid
   if (!Number.isFinite(tid) || tid <= 0 || !waId) return msg || null
   const historySync = !!opts?.historySync
+
+  // ═══ v4.6.21 — deteksi sesi kripto rusak dari pesan masuk ═══
+  //
+  // Saat dekripsi gagal, Baileys TIDAK membuang pesannya: ia menandai
+  //     messageStubType = CIPHERTEXT
+  //     messageStubParameters = [<pesan error>]
+  // (lihat node_modules/@whiskeysockets/baileys/lib/Utils/decode-wa-message.js)
+  // Lalu pesan itu tetap sampai ke messages.upsert dan — sampai sekarang —
+  // diam-diam dibuang oleh gerbang body-kosong di bawah, karena stub tidak
+  // punya teks maupun media.
+  //
+  // Akibatnya: pelanggan kirim pesan, aplikasi tidak pernah tahu, admin melihat
+  // "Connected" hijau. Itu persis kejadian 2026-12-01 (tenant-10 slot-1).
+  //
+  // Stub CIPHERTEXT pada dasarnya adalah BUKTI bahwa ada pesan nyata masuk yang
+  // tidak bisa kita baca. Kita tidak bisa menampilkannya (isinya tidak ada),
+  // tetapi kita WAJIB mencatatnya supaya sesi rusak tidak lagi tak terlihat.
+  const isCiphertextStub = msg?.messageStubType === CIPHERTEXT_STUB_TYPE
+  if (isCiphertextStub) {
+    const reason = (msg.messageStubParameters && msg.messageStubParameters[0]) || 'unknown'
+    // ═══ v4.6.21 — tidak semua CIPHERTEXT berarti sesi rusak ═══
+    //
+    // Baileys memakai stub CIPHERTEXT untuk dua hal yang sangat berbeda:
+    //
+    //  a) Dekripsi GAGAL — 'Bad MAC', 'No matching sessions found for message',
+    //     'No session record', 'Key used already or never filled'.
+    //     Ini benar-benar tanda sesi Signal tidak sinkron.
+    //
+    //  b) Pesan datang TANPA enkripsi, lalu Baileys minta versi aslinya ke HP
+    //     lewat placeholder resend (decode-wa-message.js:304,
+    //     messages-recv.js:1304). Reason-nya 'Message absent from node' — khas
+    //     pesan iklan CTWA dan placeholder multi-device. Sesi SEHAT.
+    //
+    // Menghitung (b) sebagai kerusakan akan memicu alarm palsu hanya karena
+    // masuk 3 pesan iklan. Jadi hanya (a) yang dihitung.
+    if (reason === NO_MESSAGE_FOUND_ERROR_TEXT) {
+      log(tid, inboxSlot, `[v4.6.21] placeholder resend dari ${waId} (sesi sehat, bukan kerusakan) — dilewati`)
+      return null
+    }
+
+    const count = noteDecryptFailure(tenantId, inboxSlot, reason)
+    logErr(tid, inboxSlot, `[v4.6.21] pesan masuk GAGAL didekripsi (stub CIPHERTEXT) dari ${waId}: ${reason} — total ${count} sejak connect`)
+    if (count === DECRYPT_FAILURE_ALERT_THRESHOLD) {
+      void systemLog.logError(
+        `WA sesi kripto kemungkinan RUSAK — ${count} pesan masuk gagal didekripsi di tenant ${tid} slot ${inboxSlot}. `
+          + `Inbound akan tampak mati walau status Connected. Perlu scan QR ulang (logout sesi).`,
+        { module: 'wa', tenantId: tid, meta: { slot: inboxSlot, firstReason: reason } }
+      )
+    }
+    return null
+  }
   // v4.6.16 — kaca mata utk wrapper: cek protocol/empty pada KONTEN ter-unpack
   // (ephemeral/viewOnce sering membungkus protocol event maupun teks/mEDIA nyata)
   const deepMsg = unwrapNestedMessage(msg.message)
