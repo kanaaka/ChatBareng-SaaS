@@ -1,3 +1,58 @@
+# v4.6.22 — stream:error `ack class=status` bukan gangguan sesi + detektor dekripsi disambungkan — 2026-12-07
+
+**Latar.** Tenant Parahita melaporkan nomor Slot-1 "kadang tidak sinkron": status di
+aplikasi **Connected**, di HP **Active**, tapi pesan baru tidak masuk sama sekali
+(walau pagi hari masih ada yang masuk). Pemeriksaan log produksi menemukan penyebab
+yang bisa diukur, bukan dugaan.
+
+**Temuan 1 — koneksi diputus server 81x/24 jam, merata sepanjang hari.**
+
+```
+{"tag":"stream:error","attrs":{},"content":[{"tag":"ack","attrs":{
+   "class":"status","type":"media","id":"AC32A9..."}}]}
+```
+
+Tag `ack` tidak ada di `CODE_MAP` dan node tidak membawa `attrs.code`, sehingga
+`generics.js:292` (`statusCode = +(node.attrs.code || CODE_MAP[reason] || badSession)`)
+menjatuhkannya ke **500 (badSession)** — angka yang sama dengan sesi kripto rusak.
+Padahal artinya berbeda: server menolak **satu operasi status/story**, bukan sesinya.
+Kode kita lalu bereaksi dengan reconnect; selama socket ditutup, pesan pelanggan yang
+datang tidak pernah diterima. Itu sebabnya pesan "kadang masuk, kadang tidak".
+
+*Perbaikan:* `isBenignStatusAckNode()` mengenali node ini secara eksplisit. Bila cocok:
+sesi **tidak** dihapus, tidak ada alarm badSession, `reconnectAttempts` **tidak**
+dinaikkan (supaya gangguan sesekali tidak menyeret tenant ke status `failed` lalu
+berhenti permanen), dan reconnect dilakukan cepat (2 detik) alih-alih backoff
+5–60 detik. Ack dengan class lain atau tanpa class tetap diperlakukan sebagai
+kegagalan nyata.
+
+**Temuan 2 — detektor sesi rusak v4.6.21 tidak pernah menyala.**
+
+Di 3 hari log produksi: 12 `MessageCounterError`, tetapi `Bad MAC` = 0,
+`CIPHERTEXT` = 0, dan `pesan masuk GAGAL didekripsi` = 0. Penyebabnya: `noteDecryptFailure()`
+hanya dipanggil dari `shouldPersistIncomingMessage()` saat pesan berbentuk stub
+CIPHERTEXT — sementara di `messages-recv.js` pesan yang gagal didekripsi lebih dulu
+dikirim retry request, dan bila retry tidak berhasil jalur itu berakhir di NACK tanpa
+pernah memancarkan `upsertMessage`. Alarmnya sudah benar, kabelnya tidak tersambung.
+
+*Perbaikan:* kegagalan juga ditangkap di logger Baileys (`hooks.logMethod`), satu-satunya
+titik yang pasti dilewati apa pun jalur akhirnya. Ambang alarm tetap satu angka
+(`DECRYPT_FAILURE_ALERT_THRESHOLD`), dan hook dibungkus `try/catch` agar logging tidak
+pernah menggagalkan jalur pesan.
+
+**Bukti pengujian.** 22/22 assertion PASS untuk kedua perubahan (10 kasus klasifikasi
+node termasuk `ack` tanpa class dan `attrs: null`; 6 pemeriksaan cabang reconnect;
+6 pemeriksaan sambungan detektor), ditambah uji nyata dengan pino asli: hook menyala
+tepat 1x pada pesan `Failed to decrypt message with any known session` dan tetap diam
+pada `stream errored out` maupun `statusCode: 428`.
+
+**Catatan operasional.** Perbaikan ini menghentikan penyebab putusnya, tetapi **tidak
+memulihkan** sesi Signal yang sudah bertabrakan key. Nomor yang sudah telanjur rusak
+tetap perlu logout + scan QR ulang. Urutan yang disarankan: deploy dulu, baru scan QR,
+supaya sesi baru tidak langsung rusak lagi.
+
+---
+
 # v4.6.19b — Perbaikan hasil audit: tag HTML bocor, guard tenant-lock, klaim keamanan — 2026-11-27
 
 **Latar:** v4.6.19 sudah merge ke `main`, tapi hasil QA produksi menunjukkan halaman

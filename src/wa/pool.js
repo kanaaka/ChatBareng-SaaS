@@ -55,8 +55,40 @@ const pool = new Map()
 // status connection: socket terbuka, tapi semua pesan masuk gagal dibaca.
 const decryptFailureCounts = new Map()
 
+// ═══ v4.6.22 — stream error `ack` kelas status BUKAN gangguan koneksi ═══
+//
+// Kasus nyata 2026-12-07 (tenant-8, tenant-10, slot-1 tenant Parahita): koneksi
+// diputus server setiap ~47-50 menit, 81x per 24 jam, dengan node:
+//   {"tag":"stream:error","attrs":{},"content":[{"tag":"ack","attrs":{
+//      "class":"status","type":"media","id":"AC32A9..."}}]}
+//
+// Baileys memetakannya lewat generics.js:292
+//   statusCode = +(node.attrs.code || CODE_MAP[reason] || badSession)
+// 'ack' tidak ada di CODE_MAP dan node tidak membawa attrs.code, jadi hasilnya
+// jatuh ke 500 (badSession) — angka yang sama dengan sesi kripto rusak.
+//
+// Padahal artinya lain sama sekali: server menolak SATU operasi status (upload
+// media story), bukan menolak sesi. Membalasnya dengan reconnect persis yang
+// membuat pesan pelanggan hilang: selama socket ditutup, pesan yang datang
+// tidak pernah diterima.
+//
+// Jadi node seperti ini dikenali terpisah dan TIDAK dijadikan alasan disconnect.
+// Tag `ack` generik (tanpa class/status) sengaja TIDAK termasuk: itu ack
+// kegagalan nyata dan harus tetap memicu retry.
+function isBenignStatusAckNode(node) {
+  if (!node || node.tag !== 'ack') return false
+  const classAttr = node.attrs && node.attrs.class
+  return typeof classAttr === 'string' && classAttr.toLowerCase() === 'status'
+}
+
 const WA_NOT_CONNECTED_MSG = 'WhatsApp belum terhubung untuk tenant ini'
 const WA_DISABLED_MSG = 'WhatsApp disabled (WA_DISABLED=1) — fitur WA mati di fase 1'
+
+// v4.6.22 — jeda reconnect untuk putus karena ack status/media. Pendek, karena
+// socket perlu dibuka lagi secepatnya supaya pesan pelanggan tidak menumpuk di
+// antrean server. Tidak memakai RECONNECT_DELAYS_MS karena itu sengaja panjang
+// untuk menahan gangguan berulang, sementara kejadian ini bukan gangguan sesi.
+const BENIGN_ACK_RECONNECT_DELAY_MS = 2000
 
 // Reconnect backoff: 5s → 10s → 30s → 60s → 60s, MAX 5x lalu berhenti
 // (status 'failed'). JANGAN infinite loop reconnect.
@@ -427,7 +459,38 @@ async function connectTenant(tenantId, opts = {}) {
   // tidak terdeteksi karena log bersih padahal versi sudah kedaluwarsa.
   if (version) log(tid, slot, 'WA Web version:', version.join('.'))
 
-  const logger = P({ level: 'warn' })
+  // ═══ v4.6.22 — sambungkan detektor dekripsi ke SUMBER kegagalannya ═══
+  //
+  // v4.6.21 sudah punya noteDecryptFailure() dan penghitungnya, tapi hanya
+  // dipanggil dari shouldPersistIncomingMessage() saat pesan berupa stub
+  // CIPHERTEXT. Masalahnya: pesan yang gagal didekripsi TIDAK SELALU sampai ke
+  // sana. Di Baileys messages-recv.js:1359-1395, pesan gagal dekripsi lebih dulu
+  // dikirim retry request; bila retry tidak berhasil, jalur itu berakhir di
+  // NACK dan `upsertMessage` untuk pesan tsb tidak pernah dipancarkan sebagai
+  // 'notify'. Akibat terukur di produksi 2026-12-07: 3 hari log, 12
+  // MessageCounterError, tapi hitungan 'pesan masuk GAGAL didekripsi' = 0 dan
+  // 'Bad MAC' = 0. Alarmnya ada, kabelnya tidak tersambung.
+  //
+  // Karena itu kegagalan juga ditangkap di logger Baileys sendiri — satu-
+  // satunya tempat yang pasti dilewati, apa pun jalur akhirnya.
+  const logger = P({
+    level: 'warn',
+    hooks: {
+      logMethod(args, method) {
+        try {
+          const text = args.map((a) => (typeof a === 'string' ? a : '')).join(' ')
+          if (/Failed to decrypt message with any known session/i.test(text)) {
+            const first = args.find((a) => a && typeof a === 'object')
+            const reason = first && first.message ? String(first.message) : 'No matching sessions found for message'
+            onDecryptFailureDetected(st, reason)
+          }
+        } catch {
+          // logging tidak boleh pernah menggagalkan jalur pesan
+        }
+        return method.apply(this, args)
+      },
+    },
+  })
 
   const sock = makeWASocket({
     auth: {
@@ -583,6 +646,9 @@ async function connectTenant(tenantId, opts = {}) {
         // server. Boom membawa node aslinya di `data` (socket.js:795 / :800).
         const errData = lastDisconnect?.error?.data
         const rawReasonTag = errData?.tag || null
+        // v4.6.22 — lihat isBenignStatusAckNode(). errData adalah reasonNode
+        // (socket.js:795 mengirim `data: reasonNode`).
+        const benignStatusAck = isBenignStatusAckNode(errData)
         const explicitCode = errData?.attrs?.code != null ? Number(errData.attrs.code) : null
         const rawReasonAttr = errData?.reason != null ? Number(errData.reason) : null
         // Dua jalur Baileys yang sama-sama membawa bukti eksplisit:
@@ -627,6 +693,39 @@ async function connectTenant(tenantId, opts = {}) {
           st.connectionState = 'failed'
           st.lastError = 'badSession (HTTP 500) — sesi kripto rusak, perlu scan QR ulang'
           broadcastWaStatus(st, { badSession: true, code: 500, qrNeeded: true, lastError: st.lastError })
+          return
+        }
+
+        // ═══ v4.6.22 — putus karena status/ack: sambung lagi, tapi jangan
+        // perlakukan sebagai kerusakan sesi DAN jangan buang pesan yang datang
+        // selama jeda. Lihat isBenignStatusAckNode() untuk latar lengkapnya.
+        //
+        // Tetap reconnect (socket memang sudah ditutup server — kita tidak bisa
+        // mempertahankannya), tapi tanpa alarm palsu, dengan jeda pendek, dan
+        // hitungan reconnect TIDAK dipakai supaya gangguan sesekali tidak
+        // mendorong tenant ke status 'failed' lalu berhenti permanen.
+        if (benignStatusAck && !st.manualDisconnect) {
+          logErr(tid, slot, 'stream:error ack class=status (status/media) — bukan sesi rusak; reconnect cepat tanpa hitung percobaan')
+          void systemLog.logWarn(
+            `WA diputus server karena ack status/media di tenant ${tid} slot ${slot}. `
+              + 'Ini bukan badSession: sesi tidak dihapus, reconnect dilakukan cepat.',
+            { module: 'wa', tenantId: tid, meta: { slot, type: errData?.attrs?.type || null, id: errData?.attrs?.id || null } }
+          )
+          st.lastDisconnectReason = null
+          st.lastError = null
+          if (st.reconnectTimeoutId) {
+            clearTimeout(st.reconnectTimeoutId)
+            st.reconnectTimeoutId = null
+          }
+          st.connectionState = 'reconnecting'
+          broadcastWaStatus(st, { benignStatusAck: true })
+          st.reconnectTimeoutId = setTimeout(() => {
+            st.reconnectTimeoutId = null
+            connectTenant(st.tenantId, { isReconnect: true, slot: st.slot }).catch((e) => {
+              logErr(tid, slot, 'reconnect (ack status) gagal:', e.message)
+              scheduleReconnect(st)
+            })
+          }, BENIGN_ACK_RECONNECT_DELAY_MS)
           return
         }
 
@@ -1387,6 +1486,30 @@ function noteDecryptFailure(tenantId, slot, reason) {
   }
   rec.count += 1
   return rec.count
+}
+
+/**
+ * v4.6.22 — dipanggil dari logger Baileys setiap kali dekripsi gagal total.
+ * 
+ * Sengaja TIDAK memakai noteDecryptFailure() langsung: fungsi itu dipanggil dari
+ * jalur shouldPersistIncomingMessage yang bisa melewatkan kegagalan (lihat
+ * komentar di connectTenant). Di sini kita menaikkan penghitung yang sama supaya
+ * ambang DECRYPT_FAILURE_ALERT_THRESHOLD tetap satu angka, dan menyimpan jejak
+ * terakhir agar bisa dibaca admin.
+ */
+function onDecryptFailureDetected(st, reason) {
+  if (!st) return
+  const count = noteDecryptFailure(st.tenantId, st.slot, reason)
+  st.decryptFailureCount = count
+  st.decryptFailureLastReason = reason
+  st.decryptFailureLastAt = Date.now()
+  if (count === DECRYPT_FAILURE_ALERT_THRESHOLD) {
+    void systemLog.logError(
+      `WA sesi kripto kemungkinan RUSAK — ${count} pesan masuk gagal didekripsi di tenant ${st.tenantId} slot ${st.slot}. `
+        + `Gejala: status Connected tapi inbound mati. Perlu scan QR ulang. Penyebab terakhir: ${reason}`,
+      { module: 'wa', tenantId: st.tenantId, meta: { slot: st.slot, reason } }
+    )
+  }
 }
 
 /** Reset penghitung saat connect berhasil (sesi baru = hitungan baru). */
