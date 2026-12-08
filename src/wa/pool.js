@@ -1403,7 +1403,10 @@ function extractText(msg) {
 // protocolMessage lain (revoke/ACK/historySync) tetap event protokol murni.
 function isEditedMessageWrapper(m) {
   const pm = m.protocolMessage
-  if (pm && pm.editedMessage) return true
+  // WAProto protocolMessage.type: REVOKE=0, MESSAGE_EDIT=14. Hanya 14 yang
+  // membawa isi suntingan; guard eksplisit ini tahan bila WA menambah tipe
+  // protokol baru yang kebetulan juga punya field editedMessage.
+  if (pm && pm.editedMessage && (pm.type === 14 || pm.type === undefined)) return true
   // bentuk alternatif: { editedMessage: { message: {...} } }
   if (m.editedMessage && m.editedMessage.message) return true
   return false
@@ -1414,8 +1417,27 @@ function isEditedMessageWrapper(m) {
 // suntingan. Tanpa memakai ID asli, dedupe tidak akan menemukan baris lama dan
 // suntingan muncul sebagai bubble KEDUA (temuan audit HIGH).
 function extractEditedTargetId(m) {
+  // Bentuk datar: protocolMessage{type:14, key:{id}, editedMessage}
   const pm = m?.protocolMessage
   if (pm && pm.editedMessage) return pm.key?.id || null
+  // v4.6.23 — bentuk BERSARANG: protocolMessage bisa berada di dalam
+  // ephemeralMessage/viewOnce. Tanpa ini, unwrap sudah membuka sampai isi
+  // suntingan lalu memperlakukannya sebagai teks biasa → suntingan lolos gerbang
+  // tapi tak pernah menimpa baris lama → bubble kedua muncul.
+  let cur = m
+  let guard = 0
+  while (cur && guard < 8) {
+    if (cur.protocolMessage && cur.protocolMessage.editedMessage) {
+      return cur.protocolMessage.key?.id || null
+    }
+    const next = cur.ephemeralMessage?.message
+      || cur.viewOnceMessage?.message
+      || cur.viewOnceMessageV2?.message
+      || cur.viewOnceMessageV2Extension?.message
+    if (!next) break
+    cur = next
+    guard++
+  }
   return null
 }
 
@@ -1714,6 +1736,18 @@ async function shouldPersistIncomingMessage(tenantId, msg, inboxSlot, opts = {})
         if (Object.keys(data).length) {
           await prisma.message.update({ where: { id: target.id }, data })
           log(tid, inboxSlot, `[v4.6.23] pesan diedit — baris ${target.id} diperbarui (waId=${editedTargetId})`)
+          // CS yang sedang membuka chat harus melihat suntingan tanpa refresh.
+          try {
+            broadcast.emitToTenant(tid, 'message_updated', {
+              messageId: target.id,
+              chatId: meta?.chatId || null,
+              content: newText || null,
+            })
+          } catch (_) { /* broadcast gagal tidak boleh menggagalkan ingest */ }
+        } else if (newMedia) {
+          // Suntingan media-saja: isi media tidak bisa diganti in-place (file sudah
+          // tersimpan terenkripsi). Catat eksplisit supaya tidak "diam-diam diabaikan".
+          log(tid, inboxSlot, `[v4.6.23] suntingan media-saja pada baris ${target.id} tidak didukung penuh — diabaikan`)
         }
       } else {
         log(tid, inboxSlot, `[v4.6.23] pesan diedit untuk waId=${editedTargetId} tak ditemukan — tidak membuat bubble baru`)
@@ -2263,7 +2297,14 @@ async function processIncomingMessage(tenantId, msg, meta = {}) {
   let mediaSize = null
   let effectiveText = text
   if (mediaType) {
-    const mediaMsg = (unwrapNestedMessage(msg.message) || {})[`${mediaType}Message`] || msg.message[`${mediaType}Message`]
+    // v4.6.23 — video note (ptv) tidak bisa ditemukan lewat template
+    // `${mediaType}Message` karena key-nya `ptvMessage`, bukan `videoMessage`.
+    // Tanpa alias ini mime jatuh ke octet-stream, ekstensi jadi .bin, dan
+    // caption video note hilang.
+    const deepForMedia = unwrapNestedMessage(msg.message) || {}
+    const mediaMsg = (mediaType === 'video' && (deepForMedia.ptvMessage || msg.message.ptvMessage))
+      || deepForMedia[`${mediaType}Message`]
+      || msg.message[`${mediaType}Message`]
     mediaMime = mediaMsg?.mimetype || MIME_DEFAULT
     if (mediaMsg?.caption) effectiveText = mediaMsg.caption
     else if (mediaType === 'document' && mediaMsg?.fileName) effectiveText = mediaMsg.fileName

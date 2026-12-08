@@ -133,10 +133,35 @@ belum memuat `link-preview-js` sehingga `npm ci` gagal. Diverifikasi ulang denga
 Dua assertion uji yang semula terlalu longgar (bisa lolos untuk nilai apa pun) juga
 diketatkan agar benar-benar membuktikan perilaku yang dimaksud.
 
+Reviewer ketiga (GLM) memberi **GO-WITH-NOTES** dan menemukan tiga hal lagi yang diperbaiki:
+
+3. **[MEDIUM] Video note tersimpan dengan mime salah.** Lookup media memakai template
+   `` `${mediaType}Message` `` = `videoMessage`, sedangkan key video note adalah
+   `ptvMessage`. Akibatnya `mediaMsg` undefined → mime jatuh ke `application/octet-stream`,
+   ekstensi `.bin`, dan caption hilang. → ditambah alias `ptvMessage`.
+
+4. **[MEDIUM] Suntingan tidak ter-broadcast.** Jalur edit hanya menulis ke DB tanpa
+   `emitToTenant`, jadi CS yang sedang membuka chat tidak melihat perubahan sampai refresh.
+   → broadcast `message_updated` setelah update.
+
+5. **[MEDIUM] Suntingan BERSARANG lolos gate tanpa ditangani.** Bila `protocolMessage` berada
+   di dalam `ephemeralMessage`/`viewOnce`, `unwrap` sudah membuka sampai isinya sehingga
+   dianggap teks biasa: pesan lolos gerbang protokol tetapi tak pernah menimpa baris lama →
+   persis jalur bubble hantu. → `extractEditedTargetId()` sekarang menelusuri wrapper.
+
+6. **[LOW] `isEditedMessageWrapper` tidak memvalidasi `type`.** → guard eksplisit
+   `type === 14` (MESSAGE_EDIT).
+7. **[LOW] Suntingan media-saja diabaikan diam-diam.** → dicatat eksplisit di log bahwa
+   penggantian media in-place tidak didukung.
+
+Ditambah `scripts/unit-v4623-edit-path.cjs` — menguji jalur suntingan dengan stub Prisma,
+termasuk bentuk bersarang dan memastikan REVOKE tetap ditolak.
+
 ## Verifikasi
 
 - `node --check src/wa/pool.js` — OK
 - `scripts/e2e-v4623-empty-body.cjs` — **33 PASS / 0 FAIL**
+- `scripts/unit-v4623-edit-path.cjs` — **10 PASS / 0 FAIL**
 - `scripts/unit-v4616-unwrap-extract.cjs` (regresi v4.6.16) — **18/18 PASS**
 
 ## Catatan deploy
