@@ -1,3 +1,153 @@
+# v4.6.23 — pesan pelanggan yang hilang karena tipe belum dipetakan + link preview — 2026-12-08
+
+**Latar.** Setelah v4.6.22 dipasang dan koneksi stabil, masih ada laporan berbeda:
+CS melihat **badge pesan naik**, tetapi **isi pesannya tidak pernah muncul** di thread.
+Ini bukan soal koneksi — koneksinya sehat. Ini soal pesan yang diterima sistem lalu
+**dibuang tanpa tersimpan**.
+
+**Temuan 1 — 21 pesan hilang dalam satu hari, 0 tersimpan.**
+
+Audit log produksi 2026-12-07 terhadap alasan `ghost-guard skip`:
+
+| alasan | jumlah |
+| --- | --- |
+| `empty-body-non-media` | **21** |
+| `dup-in` | 18 |
+
+Dari 21 pesan itu, **14 berasal dari chat pribadi pelanggan** (`@lid`), 7 dari grup.
+Pemeriksaan langsung ke tabel `Message` di DB produksi: **0 dari 21 ada di database.**
+Semuanya hilang, hanya menyisakan badge `+1`.
+
+**Temuan 2 — pola di lapangan mengonfirmasi album foto.**
+
+Chat `Rosa Nada Aulia` (tenant-8, chat 16944), 2026-12-07:
+
+```
+10:31:59  image  tersimpan (id 78155)
+10:32:01  SKIP   ← 2 detik kemudian, hilang
+11:33:07  image  tersimpan (id 78208)
+11:33:11  SKIP   ← hilang
+13:09:53  image  tersimpan (id 78310)
+13:09:58  SKIP   ← hilang
+13:14:14  image  tersimpan (id 78322)
+13:14:16  SKIP   ← hilang
+```
+
+Empat kejadian, pola identik: foto masuk tersimpan, pesan kedua beberapa detik
+kemudian hilang. Ini perilaku **album WhatsApp** — anak pesan album membawa payload
+nyata, tetapi induknya hanya header, dan anaknya tidak dikenali oleh pengurai kita.
+
+**Temuan 3 — akar masalah di kode, bukan di WhatsApp.**
+
+`unwrapNestedMessage()` hanya membuka wrapper `ephemeralMessage`, `viewOnceMessage`,
+`viewOnceMessageV2`, dan `viewOnceMessageV2Extension`. Wrapper lain yang membawa isi
+pelanggan nyata tidak dibuka, sehingga `extractText()`/`detectMediaType()` melihat
+objek kosong dan gate ingest menyimpulkan "bukan pesan nyata".
+
+Yang belum ditangani sebelum rilis ini:
+
+- `associatedChildMessage` — anak pesan album (pola persis insiden di atas)
+- `ptvMessage` — video note / video bulat instan
+- `editedMessage` — pesan yang diedit pelanggan
+- `listResponseMessage` — pelanggan memilih dari daftar
+- `interactiveResponseMessage.body.text` — respons tombol tanpa `paramsJson`
+- `orderMessage`, `productMessage`, `eventMessage`, `groupInviteMessage`
+- `pollUpdateMessage` — **bug nama field**: kode memeriksa `m.pollUpdate`, sedangkan
+  proto Baileys menamainya `pollUpdateMessage`, sehingga cabang itu selalu `false`
+  dan vote poll bocor menjadi bubble kosong / badge palsu
+- `pinInChatMessage`, `keepInChatMessage` — event protokol tanpa isi chat
+
+**Temuan 4 — bukti hilangnya jejak.**
+
+`logGhostSkip()` hanya mencatat `chatJid` dan `waMessageId`. Nama key protobuf pesan
+yang di-skip **tidak pernah dicatat**, sehingga ketika 21 pesan hilang kita tidak bisa
+menentukan apakah yang hilang itu pesan pelanggan atau event protokol. Audit berikutnya
+tidak mungkin dilakukan tanpa mengubah kode.
+
+**Temuan 5 — `link-preview-js` tidak pernah terpasang.**
+
+`@whiskeysockets/baileys@7.0.0-rc14` mendeklarasikan `link-preview-js@^3.0.0` sebagai
+**optional peerDependency**. Artefaknya: npm tidak memasangnya otomatis, sementara
+`baileys/lib/Utils/link-preview.js:24` melakukan `await import('link-preview-js')` saat
+membuat preview tautan. Akibatnya 13x `ERR_MODULE_NOT_FOUND` dalam sehari.
+
+Dampaknya **kosmetik, bukan fatal**: seluruh 13 pesan hari itu tetap terkirim
+(status akhir `read`/`delivered`/`sent` di DB), hanya tanpa kartu preview.
+
+---
+
+## Perubahan
+
+### `src/wa/pool.js`
+
+1. **`unwrapNestedMessage()`** — membuka `editedMessage`, `documentWithCaptionMessage`,
+   `groupMentionedMessage`, `associatedChildMessage`, dan `protocolMessage.editedMessage`.
+2. **`detectMediaType()`** — menambahkan `ptvMessage` → `'video'`.
+3. **`extractText()`** — menambahkan `listResponseMessage`, `interactiveResponseMessage.body.text`,
+   `orderMessage`, `productMessage`, `eventMessage`, `groupInviteMessage`.
+   Cabang `editedMessage` sengaja **tidak** ditaruh di sini karena wrapper-nya sudah dibuka
+   lebih dulu; menaruhnya di level ini justru menimpa isi nyata (regresi yang tertangkap
+   unit test v4.6.16, diperbaiki sebelum rilis).
+4. **`isProtocolLikeMessage()`** — `pollUpdateMessage` dikenali (bug nama field),
+   `pinInChatMessage`/`keepInChatMessage` ditambahkan, dan `isEditedMessageWrapper()`
+   memastikan pesan diedit **tidak** ditolak sebagai event protokol.
+5. **`logGhostSkip()`** — menerima `ctx` opsional dan mencatat `shape` (nama key protobuf,
+   dibatasi 8 key), `deep` (key setelah unwrap), dan `fromMe`. **Hanya nama key** yang
+   dicatat; tidak pernah isi pesan. Tanpa ini, kejadian berikutnya tetap tidak bisa diaudit.
+6. **Label log ack status** — sebelumnya selalu mencetak `(status/media)` apa pun isinya.
+   Kini mencetak `type` asli dari node. Label lama pernah menyesatkan analisa produksi
+   (2026-12-07 16:08:36 tenant-8: node mentah `type=text`, log berbunyi `status/media`).
+
+### `package.json`
+
+7. Menambahkan `"link-preview-js": "^3.0.0"` agar preview tautan berfungsi kembali.
+
+### `scripts/e2e-v4623-empty-body.cjs` (baru)
+
+33 kasus uji: album, video note, pesan diedit, respons list, interactive, order, produk,
+event, undangan grup, poll update, nesting 5 lapis, siklus wrapper, target ID suntingan,
+ditambah regresi bahwa pesan normal dan event protokol berperilaku **sama seperti sebelumnya**.
+
+## Temuan audit internal (3 reviewer independen)
+
+PR ini di-review tiga model berbeda sebelum diajukan. Dua temuan nyata diperbaiki:
+
+1. **[HIGH] Suntingan pesan muncul sebagai bubble kedua.** Dengan `editedMessage` dibuka,
+   suntingan pelanggan lolos gate protokol — tetapi dedupe memakai `msg.key.id` (ID stanza
+   suntingan), bukan `protocolMessage.key.id` (ID pesan asli). Akibatnya baris lama tidak
+   ditemukan dan lahir bubble baru: satu pesan pelanggan tampil dua kali.
+   **Perbaikan:** `extractEditedTargetId()` + penanganan eksplisit sebelum gerbang protokol —
+   cari baris ber-`waMessageId` = ID asli, `update` kontennya, dan **tidak pernah** `create`.
+   Bila baris lama tak ada, hanya dicatat ke log.
+
+2. **[MEDIUM] Batas unwrap terlalu kecil.** `guard < 4` sementara ada 8 jenis wrapper;
+   nesting 5 lapis menyisakan `associatedChildMessage` sehingga pesan tetap bisa di-skip.
+   **Perbaikan:** batas dinaikkan ke 8, ditambah uji nesting 5 lapis dan uji siklus
+   (memastikan tidak pernah loop).
+
+Satu temuan **tidak terbukti** dan tidak ditindaklanjuti: klaim bahwa `package-lock.json`
+belum memuat `link-preview-js` sehingga `npm ci` gagal. Diverifikasi ulang dengan
+`npm ci --dry-run` di direktori bersih berisi hanya `package.json` + `package-lock.json`:
+**574 paket terpasang, tanpa error**. Lockfile sudah sinkron sejak awal.
+
+Dua assertion uji yang semula terlalu longgar (bisa lolos untuk nilai apa pun) juga
+diketatkan agar benar-benar membuktikan perilaku yang dimaksud.
+
+## Verifikasi
+
+- `node --check src/wa/pool.js` — OK
+- `scripts/e2e-v4623-empty-body.cjs` — **33 PASS / 0 FAIL**
+- `scripts/unit-v4616-unwrap-extract.cjs` (regresi v4.6.16) — **18/18 PASS**
+
+## Catatan deploy
+
+- `link-preview-js` adalah dependency baru. Jalankan `npm install` di server
+  (disarankan `--ignore-scripts` bila tidak ingin memicu build frontend dari hook `postinstall`),
+  lalu restart service.
+- `version.json` sudah `v4.6.23` di branch ini.
+
+---
+
 # v4.6.22 — stream:error `ack class=status` bukan gangguan sesi + detektor dekripsi disambungkan — 2026-12-07
 
 **Latar.** Tenant Parahita melaporkan nomor Slot-1 "kadang tidak sinkron": status di

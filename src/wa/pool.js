@@ -705,11 +705,17 @@ async function connectTenant(tenantId, opts = {}) {
         // hitungan reconnect TIDAK dipakai supaya gangguan sesekali tidak
         // mendorong tenant ke status 'failed' lalu berhenti permanen.
         if (benignStatusAck && !st.manualDisconnect) {
-          logErr(tid, slot, 'stream:error ack class=status (status/media) — bukan sesi rusak; reconnect cepat tanpa hitung percobaan')
+          // v4.6.23 — cetak tipe ASLI dari node. Label lama selalu menulis
+          // "(status/media)" apa pun isinya, sehingga saat type sebenarnya
+          // `text` log tetap berbunyi media — ini pernah menyesatkan analisa
+          // produksi (2026-12-07, 16:08:36 tenant-8).
+          const ackType = (errData && errData.attrs && errData.attrs.type) || 'unknown'
+          const ackId = (errData && errData.attrs && errData.attrs.id) || null
+          logErr(tid, slot, `stream:error ack class=status (status/${ackType}) bukan sesi rusak — reconnect cepat tanpa hitung percobaan`)
           void systemLog.logWarn(
-            `WA diputus server karena ack status/media di tenant ${tid} slot ${slot}. `
+            `WA diputus server karena ack class=status type=${ackType} di tenant ${tid} slot ${slot}. `
               + 'Ini bukan badSession: sesi tidak dihapus, reconnect dilakukan cepat.',
-            { module: 'wa', tenantId: tid, meta: { slot, type: errData?.attrs?.type || null, id: errData?.attrs?.id || null } }
+            { module: 'wa', tenantId: tid, meta: { slot, type: ackType, id: ackId } }
           )
           st.lastDisconnectReason = null
           st.lastError = null
@@ -1265,11 +1271,26 @@ function getExtFromMime(mimetype) {
 function unwrapNestedMessage(m) {
   let cur = m
   let guard = 0
-  while (cur && guard < 4) {
+  // v4.6.23 — batas dinaikkan 4 → 8. Ada 8 jenis wrapper yang kini dibuka, jadi
+  // 4 putaran bisa habis sebelum isi nyata tercapai (audit: 5 lapis bersarang
+  // menyisakan associatedChildMessage → pesan di-skip). 8 cukup untuk semua
+  // kombinasi wajar; sisa putaran tetap fail-closed (tidak pernah loop).
+  while (cur && guard < 8) {
     if (cur.ephemeralMessage && typeof cur.ephemeralMessage === 'object' && cur.ephemeralMessage.message) { cur = cur.ephemeralMessage.message; guard++; continue }
     if (cur.viewOnceMessage && typeof cur.viewOnceMessage === 'object' && cur.viewOnceMessage.message) { cur = cur.viewOnceMessage.message; guard++; continue }
     if (cur.viewOnceMessageV2 && typeof cur.viewOnceMessageV2 === 'object' && cur.viewOnceMessageV2.message) { cur = cur.viewOnceMessageV2.message; guard++; continue }
     if (cur.viewOnceMessageV2Extension && typeof cur.viewOnceMessageV2Extension === 'object' && cur.viewOnceMessageV2Extension.message) { cur = cur.viewOnceMessageV2Extension.message; guard++; continue }
+    // v4.6.23 — wrapper yang sebelumnya tidak dibuka. Tanpa ini, isi di dalamnya
+    // tidak pernah terbaca extractText/detectMediaType → body dianggap kosong →
+    // pesan pelanggan di-skip sebagai empty-body-non-media (terbukti hilang 21x
+    // pada 2026-12-07: 0 dari 21 tersimpan di DB).
+    if (cur.editedMessage && typeof cur.editedMessage === 'object' && cur.editedMessage.message) { cur = cur.editedMessage.message; guard++; continue }
+    // v4.6.23 — bentuk proto asli: protocolMessage{type:14, editedMessage:{...}}.
+    // Isi suntingan pelanggan ada di dalam, bukan event protokol murni.
+    if (cur.protocolMessage && typeof cur.protocolMessage === 'object' && cur.protocolMessage.editedMessage) { cur = cur.protocolMessage.editedMessage; guard++; continue }
+    if (cur.groupMentionedMessage && typeof cur.groupMentionedMessage === 'object' && cur.groupMentionedMessage.message) { cur = cur.groupMentionedMessage.message; guard++; continue }
+    // Album WA: anak pesan album membawa payload nyata; induknya hanya header.
+    if (cur.associatedChildMessage && typeof cur.associatedChildMessage === 'object' && cur.associatedChildMessage.message) { cur = cur.associatedChildMessage.message; guard++; continue }
     break
   }
   return cur
@@ -1282,7 +1303,12 @@ function detectMediaType(msg) {
   if (m.audioMessage) return 'audio'
   if (m.stickerMessage) return 'sticker'
   if (m.documentMessage) return 'document'
-  // v4.6.16 — documentWithCaption (tipe baru WA Web): dokumen + caption
+  // v4.6.23 — video note (video bulat instan). Sebelumnya tidak dikenali → pesan
+  // pelanggan jatuh ke empty-body-non-media dan hilang dari thread CS.
+  if (m.ptvMessage) return 'video'
+  // v4.6.23 — dokumen + caption yang SUDAH di-unwrap tidak lagi berbentuk
+  // documentWithCaptionMessage (induk sudah dibuka), jadi cukup cek documentMessage
+  // di atas. Baris lama dipertahankan untuk jalur yang tidak lewat unwrap.
   if (m.documentWithCaptionMessage) return 'document'
   return null
 }
@@ -1319,6 +1345,28 @@ function extractText(msg) {
       if (pj.selectedReplyId) return `⌗ ${pj.selectedReplyId}`
     } catch { /* paramsJson bukan JSON — abaikan */ }
   }
+  // ═══ v4.6.23 — tipe pesan pelanggan yang sebelumnya TIDAK dikenali ═══
+  // Semua cabang di bawah ini dulu jatuh ke empty-body-non-media dan pesannya
+  // hilang tanpa jejak isi (hanya badge +1). Ditambahkan supaya pesan pelanggan
+  // nyata tidak pernah dibuang karena tipe yang belum dipetakan.
+  if (m.interactiveResponseMessage?.body?.text) return m.interactiveResponseMessage.body.text
+  if (m.listResponseMessage) {
+    const lr = m.listResponseMessage
+    return lr.title || lr.singleSelectReply?.selectedRowId || '📋 pilihan dari daftar'
+  }
+  if (m.orderMessage?.orderId) {
+    const items = Array.isArray(m.orderMessage.orderDetails?.itemList) ? m.orderMessage.orderDetails.itemList.length : 0
+    return `🛒 Pesanan ${m.orderMessage.orderId}${items ? ` (${items} item)` : ''}`
+  }
+  if (m.productMessage?.product?.title) return `🛍️ ${m.productMessage.product.title}`
+  if (m.eventMessage?.name) return `📅 ${m.eventMessage.name}`
+  if (m.groupInviteMessage?.groupName) return `👥 Undangan grup: ${m.groupInviteMessage.groupName}`
+  // CATATAN v4.6.23: cabang editedMessage SENGAJA tidak ada di sini.
+  // Wrapper-nya sudah dibuka oleh unwrapNestedMessage(), sehingga isi suntingan
+  // terbaca lewat cabang biasa di atas. Cabang di level ini justru menimpa isi
+  // nyata (regresi unit-v4616: documentWithCaption berisi caption 'daftar harga'
+  // berubah jadi null). `✏️ pesan diedit` hanya dipakai sebagai jaring terakhir
+  // di gate ingest kalau wrapper-nya benar-benar tak terbuka.
   return null
 }
 
@@ -1350,25 +1398,79 @@ function extractText(msg) {
 // DUA fix, satu gerbang di processIncomingMessage + satu hard-gate di handler
 // messages.upsert (defense-in-depth):
 
+// v4.6.23 — deteksi wrapper pesan diedit.
+// `editedMessage` di proto WA hanya berarti suntingan bila ia membawa isi baru;
+// protocolMessage lain (revoke/ACK/historySync) tetap event protokol murni.
+function isEditedMessageWrapper(m) {
+  const pm = m.protocolMessage
+  if (pm && pm.editedMessage) return true
+  // bentuk alternatif: { editedMessage: { message: {...} } }
+  if (m.editedMessage && m.editedMessage.message) return true
+  return false
+}
+
+// v4.6.23 — ambil ID pesan ASLI yang disunting.
+// `protocolMessage.key.id` menunjuk pesan lama; `msg.key.id` adalah ID stanza
+// suntingan. Tanpa memakai ID asli, dedupe tidak akan menemukan baris lama dan
+// suntingan muncul sebagai bubble KEDUA (temuan audit HIGH).
+function extractEditedTargetId(m) {
+  const pm = m?.protocolMessage
+  if (pm && pm.editedMessage) return pm.key?.id || null
+  return null
+}
+
 function isProtocolLikeMessage(msg) {
   const m = msg?.message
   if (!m) return false
+  // v4.6.23 — pesan DIEDIT datang sebagai protocolMessage{type:14, editedMessage}.
+  // Ia MEMBAWA teks pelanggan nyata, jadi harus dibuka dulu dan TIDAK boleh
+  // ditolak sebagai event protokol. Kalau tidak, edit pesan pelanggan hilang
+  // persis seperti kasus empty-body-non-media. Cek ini SEBELUM guard protocol.
+  if (isEditedMessageWrapper(m)) return false
   // Semua proto penanda WA — TIDAK pernah disimpan sbg row chat (v4.6.10):
   if (m.protocolMessage) return true            // ACK/EDT/historySyncNotification/revoke (message deleted)
   if (m.senderKeyDistributionMessage) return true // sender-key E2E handshake (grup)
   if (m.reactionMessage) return true            // v4.4.9 sudah menolak; tetap sbg gerbang pusat
-  if (m.pollUpdate) return true                 // vote update poll
+  // v4.6.23 — field protobuf Baileys bernama `pollUpdateMessage`; `pollUpdate`
+  // tidak pernah ada di proto sehingga cabang lama selalu false (vote poll bocor
+  // jadi bubble kosong / badge +1 palsu). Keduanya dipertahankan demi kompat.
+  if (m.pollUpdate || m.pollUpdateMessage) return true // vote update poll
+  // v4.6.23 — event protokol lain yang tidak membawa isi chat.
+  if (m.pinInChatMessage || m.keepInChatMessage) return true
   if (m.ephemeralMessage?.protocolMessage) return true // ephemeral wrapper penanda
   return false
 }
 
-function logGhostSkip(tid, slot, waId, waMessageId, reason) {
-  log(tid, slot, `[v4.6.10][ghost-guard] skip (reason=${reason}) chatJid=${waId} waMessageId=${waMessageId || '(kosong)'}`)
+// v4.6.23 — `ctx` opsional membawa bentuk pesan asli (tipe protobuf) & arah.
+// Tanpa ini, saat sebuah pesan di-skip kita kehilangan bukti BENTUK pesannya,
+// sehingga tidak mungkin diketahui apakah yang hilang itu pesan pelanggan nyata
+// atau event protokol (kejadian 2026-12-07: 21 pesan hilang, 0 bisa diidentifikasi
+// tipe aslinya karena log hanya mencatat ID). Hanya NAMA KEY yang dicatat — isi
+// pesan tidak pernah ditulis ke log.
+function logGhostSkip(tid, slot, waId, waMessageId, reason, ctx) {
+  let extra = ''
+  let shape = null
+  let fromMe = null
+  try {
+    if (ctx && ctx.message && typeof ctx.message === 'object') {
+      const keys = Object.keys(ctx.message).filter((k) => k !== 'messageContextInfo')
+      const deep = unwrapNestedMessage(ctx.message)
+      const deepKeys = deep && deep !== ctx.message ? Object.keys(deep).filter((k) => k !== 'messageContextInfo') : []
+      shape = { keys: keys.slice(0, 8), deepKeys: deepKeys.slice(0, 8) }
+      extra = ` shape=${keys.slice(0, 6).join('|') || '(kosong)'}`
+      if (deepKeys.length) extra += ` deep=${deepKeys.slice(0, 6).join('|')}`
+    }
+    if (ctx && ctx.key && typeof ctx.key.fromMe === 'boolean') {
+      fromMe = ctx.key.fromMe
+      extra += ` fromMe=${fromMe}`
+    }
+  } catch { /* logging tidak boleh menggagalkan jalur pesan */ }
+  log(tid, slot, `[v4.6.10][ghost-guard] skip (reason=${reason}) chatJid=${waId} waMessageId=${waMessageId || '(kosong)'}${extra}`)
   try {
     systemLog.logInfo(`GHOST-SKIP chat=${waId} tenant=${tid} reason=${reason}`, {
       module: 'chat',
       tenantId: tid,
-      meta: { waJid: waId, waMessageId: waMessageId || null, reason },
+      meta: { waJid: waId, waMessageId: waMessageId || null, reason, shape, fromMe },
     })
   } catch { /* best-effort */ }
 }
@@ -1583,16 +1685,56 @@ async function shouldPersistIncomingMessage(tenantId, msg, inboxSlot, opts = {})
   // senderKeyDistribution/reaction/pollUpdate/ephemeral-wrapper). REVOKE sengaja
   // ikut di-skip di v4.6.10: fitur delete pesan belum pernah ditangani pool (row
   // revoke kalau terlanjur lolos malah JADI bubble [No content] — root bug ini).
+  // ═══ v4.6.23 — PESAN DIEDIT: timpa baris lama, JANGAN buat bubble baru ═══
+  // WA mengirim suntingan sebagai protocolMessage{type:14, key:{id:ASLI}, editedMessage}.
+  // Gerbang protokol di bawah akan membuangnya (sebelumnya: suntingan hilang total).
+  // Tapi meloloskannya begitu saja juga salah: key.id = ID stanza suntingan,
+  // sehingga baris lama tak ditemukan dan muncul bubble kedua. Jadi tangani
+  // eksplisit di sini: cari baris ber-waMessageId = protocolMessage.key.id,
+  // perbarui kontennya, lalu berhenti. Bila baris lama tak ada (di luar jendela
+  // simpan / belum pernah masuk), JANGAN buat baris baru — cukup catat.
+  const editedTargetId = extractEditedTargetId(msg.message)
+  const editedBody = editedTargetId ? unwrapNestedMessage(msg.message) : null
+  if (editedTargetId && editedBody) {
+    const newText = extractText({ message: editedBody })
+    const newMedia = detectMediaType({ message: editedBody })
+    if (!newText && !newMedia) {
+      logGhostSkip(tid, inboxSlot, waId, key?.id || null, 'edit-empty', msg)
+      return null
+    }
+    try {
+      const { encryptText } = require('../services/textCrypto')
+      const target = await prisma.message.findFirst({
+        where: { tenantId: tid, waMessageId: editedTargetId },
+        select: { id: true, content: true },
+      })
+      if (target) {
+        const data = {}
+        if (newText) data.content = encryptText(newText)
+        if (Object.keys(data).length) {
+          await prisma.message.update({ where: { id: target.id }, data })
+          log(tid, inboxSlot, `[v4.6.23] pesan diedit — baris ${target.id} diperbarui (waId=${editedTargetId})`)
+        }
+      } else {
+        log(tid, inboxSlot, `[v4.6.23] pesan diedit untuk waId=${editedTargetId} tak ditemukan — tidak membuat bubble baru`)
+      }
+    } catch (e) {
+      logErr(tid, inboxSlot, '[v4.6.23] update pesan diedit gagal (non-fatal):', e.message)
+    }
+    return null
+  }
+
   if (isProtocolLikeMessage(msg) || deepProtocol) {
     logGhostSkip(tid, inboxSlot, waId, key?.id || null,
-      `protocol(${(msg.message && Object.keys(msg.message).find((k) => k !== 'messageContextInfo')) || (deepMsg && Object.keys(deepMsg).find((k) => k !== 'messageContextInfo')) || 'unknown'})`)
+      `protocol(${(msg.message && Object.keys(msg.message).find((k) => k !== 'messageContextInfo')) || (deepMsg && Object.keys(deepMsg).find((k) => k !== 'messageContextInfo')) || 'unknown'})`,
+      msg)
     return null
   }
 
   // S1a-1 — payload tanpa objek pesan (self-echo ACK upload kadang datang dengan
   // message={} / tidak ada): bukan chat nyata.
   if (!msg.message || typeof msg.message !== 'object') {
-    logGhostSkip(tid, inboxSlot, waId, key?.id || null, 'no-message-object')
+    logGhostSkip(tid, inboxSlot, waId, key?.id || null, 'no-message-object', msg)
     if (!deepProtocol && !opts?.historySync) await liftChatBadgeOnHiddenInbound(tid, waId, key, inboxSlot, 'no-message-object')
     return null
   }
@@ -1603,7 +1745,10 @@ async function shouldPersistIncomingMessage(tenantId, msg, inboxSlot, opts = {})
   const bodyText = extractText(msg)
   const bodyMedia = detectMediaType(msg)
   if (!bodyText && !bodyMedia) {
-    logGhostSkip(tid, inboxSlot, waId, key?.id || null, historySync ? 'empty-body-sync' : 'empty-body-non-media')
+    // v4.6.23 — ctx dikirim supaya bentuk pesan (nama key protobuf) tercatat.
+    // Tanpa ini, kejadian berikutnya tetap tak bisa diaudit: kita tahu pesan
+    // hilang, tapi tidak tahu tipe aslinya.
+    logGhostSkip(tid, inboxSlot, waId, key?.id || null, historySync ? 'empty-body-sync' : 'empty-body-non-media', msg)
     if (!deepProtocol && !opts?.historySync) await liftChatBadgeOnHiddenInbound(tid, waId, key, inboxSlot, 'empty-body')
     return null
   }
@@ -2666,6 +2811,7 @@ module.exports = {
   // v4.6.16 — buka utk unit-test (read-only util; tidak menyentuh socket session)
   unwrapNestedMessage,
   extractText,
+  extractEditedTargetId,
   detectMediaType,
   isProtocolLikeMessage,
   connectAllTenants,
