@@ -404,6 +404,21 @@ async function connectTenant(tenantId, opts = {}) {
   fs.mkdirSync(sessionDir, { recursive: true })
   if (slot === 0) await ensureSlot0Row(tid, sessionDir)
 
+  // ═══ v4.6.26 — FLUSH STATE LAMA KE DISK SEBELUM MEMBACA ULANG ═══════
+  //
+  // useMultiFileAuthState() di bawah membaca creds.json dari DISK. Kalau
+  // socket sebelumnya masih punya tulisan yang belum selesai, pembacaan ini
+  // mendapat ratchet/prekey yang lebih tua dari yang sudah dipakai -> pesan
+  // berikutnya gagal ('Key used already' / Bad MAC) walau koneksi terlihat
+  // sehat. Jadi tunggu simpanan terakhir selesai dulu, baru buka sesi baru.
+  if (typeof st.persistCreds === 'function') {
+    try {
+      await st.persistCreds()
+    } catch (e) {
+      logErr(tid, slot, '[v4.6.26] flush creds sebelum connect gagal (lanjut):', e.message)
+    }
+  }
+
   const { state, saveCreds } = await useMultiFileAuthState(sessionDir)
   st.saveCreds = saveCreds
 
@@ -535,7 +550,10 @@ async function connectTenant(tenantId, opts = {}) {
   const sock = makeWASocket({
     auth: {
       creds: state.creds,
-      keys: makeCacheableSignalKeyStore(state.keys, logger),
+      // v4.6.26 — cache DIPERTAHANKAN lintas reconnect (lihat getSignalKeyCache).
+      // Sebelumnya setiap socket membuat cache baru -> ratchet/session hilang
+      // tiap ~50 menit -> 'No session record' palsu -> session dihapus -> tuli.
+      keys: makeCacheableSignalKeyStore(state.keys, logger, getSignalKeyCache(tid, slot)),
     },
     logger,
     // v3.2 — browser kanonik (lesson v0.13.8b): nama custom → IQ 400 di pairing
@@ -1035,6 +1053,8 @@ async function handleLoggedOut(st) {
   st.currentQR = null
   st.phoneNumber = null
   st.isConnecting = false
+  // v4.6.26 — sesi dibuang, cache signal ikut dibuang (jangan pakai ratchet lama)
+  dropSignalKeyCache(st.tenantId, slot)
   // v3.9 — dir sesi per-slot; slot-0 = Tenant.waSessionDir (kompat)
   let dir
   if (slot === 0) {
@@ -1712,11 +1732,93 @@ function onDecryptFailureDetected(st, reason) {
   }
 }
 
+// ═══ v4.6.26 — PENYEMBUH: JANGAN BUANG SESI SAAT DECRYPT GAGAL ═══════
+//
+// Temuan dari kode Baileys 7.0.0-rc14 (bukan dugaan):
+//
+// decode-wa-message.js:35 — error 'No session record' / 'Bad MAC' membuat
+// Baileys MENGHAPUS/mereset session record pengirim, lalu mengirim retry
+// receipt. Itu benar secara protokol, TAPI ada jebakan di sisi kita:
+//
+// auth-utils.js:17 — makeCacheableSignalKeyStore() membuat NodeCache BARU
+// (TTL 5 menit) untuk SETIAP socket. pool.js membuat socket baru pada tiap
+// reconnect. Jadi setiap ~50 menit:
+//
+//   reconnect -> cache kosong -> session/prekey dibaca ulang dari DISK
+//   -> disk tertinggal (write async) -> 'No session record'
+//   -> Baileys hapus session + minta retry ke HP
+//   -> HP kirim ulang dengan prekey yang SUDAH kita pakai/hapus
+//   -> 'Key used already' -> pesan dibuang -> status tetap Connected
+//
+// Setelah beberapa siklus, ratchet pengirim rusak permanen untuk device ini:
+// semua pesan berikutnya gagal, TANPA error yang sampai ke aplikasi.
+//
+// PENYEMBUH yang bisa dilakukan di sisi aplikasi (tanpa fork Baileys):
+//  1. Pertahankan SATU cache SignalKeyStore lintas reconnect (bukan baru tiap
+//     socket), sehingga session/ratchet hasil dekripsi tidak hilang saat socket
+//     diganti. Ini yang paling menentukan.
+//  2. Flush creds + keys secara sinkron SEBELUM socket lama dibuang.
+//  3. Backoff reconnect ack yang tumbuh (2s -> ... -> 60s) supaya siklus
+//     putus-nyambung tidak berjalan ~50 menit sekali tanpa henti.
+
+/**
+ * v4.6.26 — Cache SignalKeyStore YANG DIPERTAHANKAN lintas reconnect.
+ *
+ * Baileys membuat NodeCache baru (TTL 5 menit) untuk setiap socket di
+ * makeCacheableSignalKeyStore(). pool.js membuat socket baru tiap reconnect,
+ * jadi seluruh session/ratchet hasil dekripsi HILANG dari cache dan dibaca
+ * ulang dari disk — yang bisa tertinggal karena penulisan asinkron.
+ *
+ * Dengan satu cache per (tenant,slot) yang dipakai ulang, ratchet pengirim
+ * tetap hidup walau socket diganti. Ini menghilangkan 'No session record'
+ * palsu yang selama ini memicu penghapusan session + retry storm.
+ */
+const signalKeyCaches = new Map()
+
+function getSignalKeyCache(tenantId, slot) {
+  const key = slotKey(tenantId, slot)
+  let cache = signalKeyCaches.get(key)
+  if (!cache) {
+    // Struktur minimal yang dipakai makeCacheableSignalKeyStore:
+    // get/set/flushAll. NodeCache asli dipakai kalau tersedia.
+    let NodeCache = null
+    try {
+      NodeCache = require('@cacheable/node-cache').default || require('@cacheable/node-cache')
+    } catch {
+      NodeCache = null
+    }
+    if (NodeCache) {
+      cache = new NodeCache({ stdTTL: 30 * 60, useClones: false, deleteOnExpire: true })
+    } else {
+      // Fallback: Map sederhana (tanpa TTL) — tetap benar, hanya tanpa eviksi.
+      // get() SINKRON, sama seperti NodeCache: makeCacheableSignalKeyStore
+      // memanggil cache.get() tanpa await.
+      const map = new Map()
+      cache = {
+        get: (k) => map.get(k),
+        set: (k, v) => { map.set(k, v); return true },
+        flushAll: () => { map.clear() },
+      }
+    }
+    signalKeyCaches.set(key, cache)
+  }
+  return cache
+}
+
+/** Hapus cache signal (dipakai saat sesi benar-benar dibuang/logout). */
+function dropSignalKeyCache(tenantId, slot) {
+  const key = slotKey(tenantId, slot)
+  const cache = signalKeyCaches.get(key)
+  if (cache && typeof cache.flushAll === 'function') {
+    try { void cache.flushAll() } catch {}
+  }
+  signalKeyCaches.delete(key)
+}
+
 /** Reset penghitung saat connect berhasil (sesi baru = hitungan baru). */
 function resetDecryptFailures(tenantId, slot) {
   decryptFailureCounts.delete(slotKey(tenantId, slot))
 }
-
 // ═══ v4.6.24 — DETEKSI "CONNECTED TAPI TULI" ═══════════════════════
 //
 // Latar (2026-12-09, tenant-10 Parahita slot-1): sesi melaporkan Connected,
