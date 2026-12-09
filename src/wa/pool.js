@@ -90,6 +90,19 @@ const WA_DISABLED_MSG = 'WhatsApp disabled (WA_DISABLED=1) — fitur WA mati di 
 // untuk menahan gangguan berulang, sementara kejadian ini bukan gangguan sesi.
 const BENIGN_ACK_RECONNECT_DELAY_MS = 2000
 
+// ═══ v4.6.24 — AMBANG "CONNECTED TAPI TULI" ═══════════════════════
+//
+// Berapa lama sesi boleh menyatakan Connected tanpa satu pun pesan masuk
+// sebelum dianggap SUSPEK TULI. Dipilih 25 menit karena:
+//   - Pola reconnect slot-1 adalah ~50 menit, jadi 25 menit = setengah siklus
+//     (cukup awal untuk menangkap kerusakan sebelum klinik buka jam 08:00).
+//   - Trafik normal tenant klinik tidak pernah 25 menit sepi pada jam kerja.
+//   - TIDAK memicu auto-logout / hapus sesi. Kanaka (2026-12-09): "Kasih
+//     Notifikasi kalau nomornya saat sesi terdeteksi rusak." Deteksi saja.
+const DEAF_SUSPECT_MINUTES = 25
+// Jangan periksa sebelum sesi sempat hidup sebentar (hindari alarm saat connect).
+const DEAF_CHECK_INTERVAL_MS = 5 * 60 * 1000
+
 // Reconnect backoff: 5s → 10s → 30s → 60s → 60s, MAX 5x lalu berhenti
 // (status 'failed'). JANGAN infinite loop reconnect.
 const RECONNECT_DELAYS_MS = [5000, 10000, 30000, 60000, 60000]
@@ -135,6 +148,33 @@ function tenantState(tenantId, slot = 0) {
       isConnecting: false,
       manualDisconnect: false,
       saveCreds: null,
+      // ═══ v4.6.24 — deteksi "Connected tapi tuli" ═══════════════════
+      //
+      // Kasus 2026-12-07..09 (tenant-10 Parahita SLOT-1, nomor 26888): sesi
+      // melaporkan "Connected sebagai +62..." tapi TIDAK SATU PUN pesan masuk
+      // selama berjam-jam. Terukur dari log produksi:
+      //   - 64 siklus connect slot-1 dalam rentang 7-9 Des.
+      //   - 50 dari 64 siklus: 0 pesan masuk, 0 receipts.
+      //   - Setelah scan QR ulang (8 Des 12:26 WIB), inbound benar-benar mati
+      //     lagi pada 8 Des 20:49 WIB — bertahan hanya 8 jam 22 menit.
+      //   - Slot-0 (nomor 28880) di tenant yang sama: normal terus.
+      //
+      // Akar masalah: reconnect ack (~tiap 50 menit, delay 2 detik, TANPA
+      // hitung attempt) memuat ulang auth state dari disk, dan saveCreds
+      // bersifat fire-and-forget. Akibatnya state kripto yang lebih maju di
+      // memori bisa tertimpa versi basi di disk -> Bad MAC / MessageCounterError
+      // -> Baileys membuang pesan gagal-dekripsi SEBELUM messages.upsert,
+      // sehingga aplikasi tidak punya jejak apa pun dan status tetap hijau.
+      //
+      // Perbaikan di sini bukan menyembuhkan kripto (itu wewenang Baileys),
+      // tapi MEMBUAT KEADAAN TULI TERLIHAT: catat kapan pesan terakhir benar-
+      // benar masuk, dan naikkan alarm bila Connected terlalu lama tanpa inbound.
+      lastInboundAt: null,       // epoch ms pesan masuk terakhir (any slot)
+      lastInboundCycleAt: null,  // epoch ms saat siklus connect berjalan mulai
+      inboundInCycle: 0,         // jumlah pesan masuk pada siklus berjalan
+      deafAlerted: false,        // sudah di-alert untuk siklus ini?
+      deafTimer: null,           // timer pemeriksa tuli
+      connectedAt: null,         // epoch ms saat 'Connected' terakhir
       // v3.5 — in-memory Set per socket: LID yang sudah pernah dikirim
       // requestPhoneNumber (hindari spam). Reset saat connect (reconnect baru).
       requestPhoneSentSet: new Set(),
@@ -526,10 +566,21 @@ async function connectTenant(tenantId, opts = {}) {
     try {
       const { connection, lastDisconnect, qr } = update
 
+      // ═══ v4.6.24 — sesi BENAR-BENAR BARU: reset hitungan dekripsi ═══
+      //
+      // Hanya di sini (QR muncul = sesi lama sudah tidak dipakai) hitungan
+      // kegagalan dekripsi boleh direset. Sebelum v4.6.24 reset terjadi pada
+      // setiap 'open', termasuk reconnect transien tiap ~50 menit — yang
+      // membuat alarm dekripsi mustahil menyala (lihat catatan di 'open').
       if (qr) {
         st.currentQR = qr
         st.connectionState = 'qr'
         st.isConnecting = false
+        st.deafSuspect = false
+        st.deafAlerted = false
+        st.lastInboundAt = null
+        resetDecryptFailures(tid, slot) // v4.6.24 — sesi baru, hitungan baru
+        stopDeafCheck(st)
         try {
           const qrDataUrl = await QRCode.toDataURL(qr, { width: 300 })
           broadcastWaStatus(st, { qrDataUrl })
@@ -552,7 +603,25 @@ async function connectTenant(tenantId, opts = {}) {
         st.reconnectAttempts = 0
         st.lastError = null // v4.6.20 — bersihkan alasan gagal setelah pulih
         st.lastDisconnectReason = null // v4.6.21 — sesi baru, penyebab lama tidak relevan
-        resetDecryptFailures(tid, slot) // v4.6.21 — sesi baru, hitungan baru
+        // ═══ v4.6.24 — JANGAN reset hitungan dekripsi di sini ══════════
+        //
+        // Sebelumnya (v4.6.21): resetDecryptFailures(tid, slot) dipanggil tiap
+        // kali 'open'. Itu MEMATIKAN alarm yang justru dibuat untuk kasus ini:
+        // reconnect ack terjadi ~tiap 50 menit, jadi hitungan tidak pernah
+        // mencapai ambang 3. Bukti produksi 7-9 Des 2026 — 3 hari log:
+        //   0 kemunculan "pesan masuk GAGAL didekripsi", 0 "Bad MAC",
+        //   padahal inbound slot-1 mati total sejak 8 Des 20:49 WIB.
+        // Komentar v4.6.22 di atas sudah mengakui: "Alarmnya ada, kabelnya
+        // tidak tersambung."
+        //
+        // Hitungan sekarang HANYA di-reset ketika sesi benar-benar baru (pairing
+        // QR berhasil), lewat resetDecryptFailures() di handler 'qr'->pairing
+        // sukses. Reconnect transien TIDAK lagi menghapus bukti kerusakan.
+        st.connectedAt = Date.now()
+        st.lastInboundCycleAt = Date.now()
+        st.inboundInCycle = 0
+        st.deafAlerted = false
+        scheduleDeafCheck(st)
         try {
           st.phoneNumber = sock.user?.id?.split(':')[0] || null
         } catch {
@@ -588,6 +657,7 @@ async function connectTenant(tenantId, opts = {}) {
         // sebagai error transien biasa supaya retry tetap berjalan.
         const clientTooOld = statusCode === 405 && !isVersionLikelyCurrent()
         st.connectionState = 'close'
+        stopDeafCheck(st) // v4.6.24 — socket tutup, timer tuli tidak relevan
         log(tid, slot, 'Connection closed, statusCode:', statusCode, 'manualDisconnect:', st.manualDisconnect)
 
         if (loggedOut && !st.manualDisconnect) {
@@ -796,6 +866,12 @@ async function connectTenant(tenantId, opts = {}) {
     for (const msg of messages) {
       try {
         if (msg.key?.remoteJid === 'status@broadcast') continue
+        // ═══ v4.6.24 — sinyal hidup: ada pesan nyata sampai ke handler ═══
+        // Dicatat SEBELUM gerbang ghost-gate, supaya pesan yang nanti dibuang
+        // (dup/protocol) tetap membuktikan inbound TIDAK tuli. Tanpa ini,
+        // slot yang banyak pesan iklan/protokol akan salah dituduh tuli.
+        // Yang TIDAK dihitung: status@broadcast dan fromMe (pesan kita sendiri).
+        if (!msg.key?.fromMe) noteInbound(st)
         // v4.1.0 — WA Channel (@newsletter) = one-way broadcast — BUKAN percakapan
         // customer (fondasi: v4.0.0c hotfix, QA Kanaka 11:57). Ganti plain-skip →
         // JALUR ARSIP read-only (spec docs/spec-v4.1.0-channels.md §3):
@@ -1639,6 +1715,90 @@ function onDecryptFailureDetected(st, reason) {
 /** Reset penghitung saat connect berhasil (sesi baru = hitungan baru). */
 function resetDecryptFailures(tenantId, slot) {
   decryptFailureCounts.delete(slotKey(tenantId, slot))
+}
+
+// ═══ v4.6.24 — DETEKSI "CONNECTED TAPI TULI" ═══════════════════════
+//
+// Latar (2026-12-09, tenant-10 Parahita slot-1): sesi melaporkan Connected,
+// outbound jalan, tapi inbound nol selama jam-jam kerja. Tidak ada error yang
+// terlihat karena Baileys membuang pesan gagal-dekripsi sebelum messages.upsert.
+// Akibatnya satu-satunya penanda yang tersisa adalah: TIDAK ADA pesan masuk.
+//
+// Fungsi di bawah mengubah "tidak ada pesan" menjadi sinyal positif:
+//   - setiap pesan masuk memperbarui lastInboundAt (noteInbound)
+//   - timer berkala memeriksa: Connected > DEAF_SUSPECT_MINUTES tanpa inbound
+//     => catat ke systemLog + tandai st.deafSuspect = true (badge UI jadi kuning)
+//
+// SENGAJA TIDAK menghapus sesi dan TIDAK memaksa QR (keputusan Kanaka
+// 2026-12-09: cukup notifikasi). Tim IT yang memutuskan tindakan lanjut.
+
+/** Catat satu pesan masuk nyata pada siklus berjalan. */
+function noteInbound(st) {
+  if (!st) return
+  st.lastInboundAt = Date.now()
+  st.inboundInCycle = (st.inboundInCycle || 0) + 1
+  if (st.deafSuspect) {
+    st.deafSuspect = false
+    st.deafAlerted = false
+    log(st.tenantId, st.slot, '[v4.6.24] inbound pulih — status tuli dicabut')
+    broadcastWaStatus(st)
+  }
+}
+
+/** Jadwalkan pemeriksaan tuli berkala selama socket hidup. */
+function scheduleDeafCheck(st) {
+  if (!st) return
+  if (st.deafTimer) {
+    clearInterval(st.deafTimer)
+    st.deafTimer = null
+  }
+  st.deafTimer = setInterval(() => {
+    try {
+      runDeafCheck(st)
+    } catch (e) {
+      logErr(st.tenantId, st.slot, '[v4.6.24] deaf check error:', e.message)
+    }
+  }, DEAF_CHECK_INTERVAL_MS)
+  // jangan menahan proses tetap hidup hanya karena timer ini
+  if (st.deafTimer && typeof st.deafTimer.unref === 'function') st.deafTimer.unref()
+}
+
+function stopDeafCheck(st) {
+  if (st && st.deafTimer) {
+    clearInterval(st.deafTimer)
+    st.deafTimer = null
+  }
+}
+
+/** Inti pemeriksaan: apakah sesi Connected terlalu lama tanpa pesan masuk? */
+function runDeafCheck(st) {
+  if (!st || st.connectionState !== 'open') return
+  const now = Date.now()
+  const since = st.lastInboundAt || st.connectedAt || st.lastInboundCycleAt
+  if (!since) return
+  const silentMin = Math.floor((now - since) / 60000)
+  if (silentMin < DEAF_SUSPECT_MINUTES) return
+  if (st.deafAlerted) return
+
+  st.deafAlerted = true
+  st.deafSuspect = true
+  const label = st.phoneNumber ? `+${st.phoneNumber}` : 'nomor tak dikenal'
+  const msg = `WA SUSPEK TULI — tenant ${st.tenantId} slot ${st.slot} (${label}) sudah Connected `
+    + `${silentMin} menit tanpa satu pun pesan masuk. Status tampak hijau tapi inbound kemungkinan mati. `
+    + 'Sesi TIDAK dihapus otomatis. Tindakan: cek device tertaut, lalu logout + scan QR ulang.'
+  logErr(st.tenantId, st.slot, `[v4.6.24] ${msg}`)
+  void systemLog.logError(msg, {
+    module: 'wa',
+    tenantId: st.tenantId,
+    meta: {
+      slot: st.slot,
+      silentMinutes: silentMin,
+      lastInboundAt: st.lastInboundAt ? new Date(st.lastInboundAt).toISOString() : null,
+      connectedAt: st.connectedAt ? new Date(st.connectedAt).toISOString() : null,
+      suspectDeaf: true,
+    },
+  })
+  broadcastWaStatus(st, { suspectDeaf: true, silentMinutes: silentMin })
 }
 
 async function shouldPersistIncomingMessage(tenantId, msg, inboxSlot, opts = {}) {
