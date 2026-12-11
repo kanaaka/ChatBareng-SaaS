@@ -90,6 +90,31 @@ const WA_DISABLED_MSG = 'WhatsApp disabled (WA_DISABLED=1) — fitur WA mati di 
 // untuk menahan gangguan berulang, sementara kejadian ini bukan gangguan sesi.
 const BENIGN_ACK_RECONNECT_DELAY_MS = 2000
 
+// ═══ v4.6.27 — BATAS reconnect ack-status + alarm deranya ═══════════════
+//
+// Kenapa ini ada. v4.6.22 memberi jalur `ack class=status` reconnect 2 detik
+// TANPA hitungan dan TANPA backoff (lihat cabang `benignStatusAck` di bawah:
+// `return` sebelum scheduleReconnect, jadi RECONNECT_DELAYS_MS dan
+// MAX_RECONNECT_ATTEMPTS tidak berlaku). Niatnya benar saat ditulis: satu ack
+// status bukan kerusakan sesi.
+//
+// Masalahnya terukur di produksi 2026-12-09..11: server memutus SIKLUS PENUH
+// tiap ~50 menit, jadi reconnect instan terjadi 73x dalam 3 hari. Tiap
+// reconnect memuat ulang state Signal dari disk; bila penulisan belum selesai,
+// yang dimuat versi dengan chainKey.counter mundur -> fillMessageKeys tidak
+// mengisi -> MessageCounterError 'Key used already or never filled'
+// (libsignal/session_cipher.js:232-239). Karena storeRecord hanya dipanggil
+// SETELAH sukses (baris 184), disk tidak pernah maju, dan reconnect berikutnya
+// memutar ulang state mundur yang sama. Hasilnya: tenant-10 slot-1 tuli
+// permanen 12 jam tanpa satu pun pemulihan.
+//
+// Jadi jumlah putus-sejenis itu SENDIRI adalah sinyal: satu-dua kali = gangguan,
+// lebih dari itu = server sedang memutus siklus penuh dan reconnect instan
+// memperburuk keadaan. Lewat ambang, kita pindah ke backoff biasa (yang juga
+// berhenti di MAX_RECONNECT_ATTEMPTS) dan menaikkan alarm supaya admin tahu.
+const BENIGN_ACK_STORM_WINDOW_MS = 60 * 60 * 1000 // 1 jam
+const BENIGN_ACK_STORM_THRESHOLD = 5 // >5x dalam 1 jam = badai, bukan gangguan
+
 // ═══ v4.6.24 — AMBANG "CONNECTED TAPI TULI" ═══════════════════════
 //
 // Berapa lama sesi boleh menyatakan Connected tanpa satu pun pesan masuk
@@ -369,6 +394,20 @@ async function connectTenant(tenantId, opts = {}) {
   if (st.sock && ['connecting', 'qr', 'open'].includes(st.connectionState)) {
     return st // sudah hidup — jangan double-connect
   }
+
+  // v4.6.27 — lepas intip console.error sisa socket sebelumnya. Teardown tidak
+  // selalu lewat stopDeafCheck (mis. jalur reconnect sukses), jadi pembersihan
+  // di sini yang menjamin tepat satu pembungkus aktif per socket.
+  if (Array.isArray(st.__restoreConsoleError) && st.__restoreConsoleError.length) {
+    for (const restore of st.__restoreConsoleError) {
+      try {
+        restore()
+      } catch {
+        // tidak fatal
+      }
+    }
+    st.__restoreConsoleError = []
+  }
   if (st.reconnectTimeoutId) {
     clearTimeout(st.reconnectTimeoutId)
     st.reconnectTimeoutId = null
@@ -514,29 +553,50 @@ async function connectTenant(tenantId, opts = {}) {
   // tidak terdeteksi karena log bersih padahal versi sudah kedaluwarsa.
   if (version) log(tid, slot, 'WA Web version:', version.join('.'))
 
-  // ═══ v4.6.22 — sambungkan detektor dekripsi ke SUMBER kegagalannya ═══
+  // ═══ v4.6.27 — TANGKAP KEGAGALAN DEKRIPSI DI SUMBER YANG BENAR ═══
   //
-  // v4.6.21 sudah punya noteDecryptFailure() dan penghitungnya, tapi hanya
-  // dipanggil dari shouldPersistIncomingMessage() saat pesan berupa stub
-  // CIPHERTEXT. Masalahnya: pesan yang gagal didekripsi TIDAK SELALU sampai ke
-  // sana. Di Baileys messages-recv.js:1359-1395, pesan gagal dekripsi lebih dulu
-  // dikirim retry request; bila retry tidak berhasil, jalur itu berakhir di
-  // NACK dan `upsertMessage` untuk pesan tsb tidak pernah dipancarkan sebagai
-  // 'notify'. Akibat terukur di produksi 2026-12-07: 3 hari log, 12
-  // MessageCounterError, tapi hitungan 'pesan masuk GAGAL didekripsi' = 0 dan
-  // 'Bad MAC' = 0. Alarmnya ada, kabelnya tidak tersambung.
+  // v4.6.22 memasang pino hook (`logMethod`) di sini dengan pola
+  // /Failed to decrypt message with any known session/. Itu TIDAK PERNAH
+  // terpanggil, dan audit forensik 2026-12-12 membuktikan kenapa:
   //
-  // Karena itu kegagalan juga ditangkap di logger Baileys sendiri — satu-
-  // satunya tempat yang pasti dilewati, apa pun jalur akhirnya.
+  //   libsignal/session_cipher.js:147  console.error("Session error:" + e)
+  //   libsignal/session_cipher.js:151  console.error("Failed to decrypt message ...")
+  //
+  // Keduanya `console.error` LANGSUNG, bukan logger pino. pino hook hanya
+  // mengintersep logger.warn/error/info yang dilewatkan Baileys; console.*
+  // melewati pino sepenuhnya. Jadi 12 MessageCounterError di produksi
+  // (9-11 Des) tidak menaikkan counter sama sekali -> alarm `sesi kripto
+  // RUSAK` tidak pernah menyala -> kita buta selama 3 hari.
+  //
+  // Perbaikan: intip console.error pada jendela hidup socket ini, hitung hanya
+  // pola yang memang dilempar libsignal, lalu teruskan ke console.error asli.
+  // Pemasangan/pelepasan dijaga supaya tidak menumpuk saat reconnect.
+  //
+  // Pola sengaja mencakup tiga keluarga error yang berbeda, karena masing-masing
+  // berarti hal lain: MessageCounterError (ratchet/counter), Bad MAC (kunci
+  // tidak cocok), dan 'No session record' / 'No matching sessions' (sesi hilang).
+  //
+  // PENTING: saat libsignal melempar objek Error, `err.message` HANYA berisi teks
+  // pesannya — nama kelas (MessageCounterError) tidak ikut. Jadi teks polos
+  // 'Key used already or never filled' WAJIB cocok juga, kalau tidak kita
+  // mengulang kesalahan v4.6.22: alarm ada, kabel tidak tersambung.
+  const DECRYPT_ERR_PATTERN = /MessageCounterError|Key used already or never filled|Bad MAC|No session record|No matching sessions found/i
+  const restoreConsoleError = installDecryptFailureTrap(st, DECRYPT_ERR_PATTERN)
+  if (!st.__restoreConsoleError) st.__restoreConsoleError = []
+  st.__restoreConsoleError.push(restoreConsoleError)
+
   const logger = P({
     level: 'warn',
     hooks: {
       logMethod(args, method) {
         try {
           const text = args.map((a) => (typeof a === 'string' ? a : '')).join(' ')
-          if (/Failed to decrypt message with any known session/i.test(text)) {
+          // Jalur kedua: Baileys decode-wa-message.js:296 memang memanggil
+          // logger.error(ctx, 'failed to decrypt message'). String-nya lowercase
+          // dan TIDAK memuat nama error, jadi cocokkan dua-duanya.
+          if (DECRYPT_ERR_PATTERN.test(text) || /failed to decrypt message/i.test(text)) {
             const first = args.find((a) => a && typeof a === 'object')
-            const reason = first && first.message ? String(first.message) : 'No matching sessions found for message'
+            const reason = first && first.message ? String(first.message) : text.slice(0, 200)
             onDecryptFailureDetected(st, reason)
           }
         } catch {
@@ -799,6 +859,40 @@ async function connectTenant(tenantId, opts = {}) {
           // produksi (2026-12-07, 16:08:36 tenant-8).
           const ackType = (errData && errData.attrs && errData.attrs.type) || 'unknown'
           const ackId = (errData && errData.attrs && errData.attrs.id) || null
+
+          // ═══ v4.6.27 — hitung dulu, baru putuskan jalur recovery ═══
+          // Satu-dua ack status = gangguan normal: reconnect instan 2 detik.
+          // Lebih dari BENIGN_ACK_STORM_THRESHOLD dalam 1 jam = server sedang
+          // memutus siklus penuh. Reconnect instan di kondisi itu justru
+          // memperburuk (state Signal dimuat ulang sebelum penulisan selesai →
+          // MessageCounterError → tuli permanen, lihat catatan di konstanta).
+          const ackCount = noteBenignAck(st)
+          const ackStorm = ackCount > BENIGN_ACK_STORM_THRESHOLD
+
+          if (ackStorm) {
+            logErr(tid, slot, `stream:error ack class=status (status/${ackType}) ke-${ackCount} dalam 1 jam — BADAI, pakai backoff bukan reconnect instan`)
+            void systemLog.logError(
+              `WA tenant ${tid} slot ${slot} diputus server ${ackCount}x dalam 1 jam (ack class=status type=${ackType}). `
+                + 'Reconnect instan dihentikan sementara dan diganti backoff, karena reconnect berulang '
+                + 'sebelum state Signal tertulis tuntas membuat pesan masuk gagal didekripsi (sesi jadi tuli). '
+                + 'Kalau ini berlanjut, sesi slot ini kemungkinan perlu dibangun ulang.',
+              { module: 'wa', tenantId: tid, meta: { slot, type: ackType, id: ackId, ackCountInHour: ackCount } }
+            )
+            st.lastDisconnectReason = null
+            st.lastError = null
+            if (st.reconnectTimeoutId) {
+              clearTimeout(st.reconnectTimeoutId)
+              st.reconnectTimeoutId = null
+            }
+            st.connectionState = 'reconnecting'
+            broadcastWaStatus(st, { benignStatusAck: true, ackStorm: true })
+            // Backoff normal + batas MAX_RECONNECT_ATTEMPTS. Sengaja TIDAK
+            // instan: memberi waktu penulisan state Signal selesai dan server
+            // berhenti memutus siklus.
+            scheduleReconnect(st)
+            return
+          }
+
           logErr(tid, slot, `stream:error ack class=status (status/${ackType}) bukan sesi rusak — reconnect cepat tanpa hitung percobaan`)
           void systemLog.logWarn(
             `WA diputus server karena ack class=status type=${ackType} di tenant ${tid} slot ${slot}. `
@@ -1691,6 +1785,57 @@ const CIPHERTEXT_STUB_TYPE = 2
 const NO_MESSAGE_FOUND_ERROR_TEXT = 'Message absent from node'
 
 /**
+ * v4.6.27 — Pasang intip pada `console.error` untuk menangkap kegagalan dekripsi
+ * yang dilempar libsignal. Mengembalikan fungsi pemulih (idempoten).
+ *
+ * Kenapa console.error: libsignal/src/session_cipher.js:147 dan :151 memanggil
+ * `console.error` langsung. Ia tidak menerima logger, tidak memakai pino, dan
+ * tidak pernah melewati hook logMethod. Satu-satunya cara mengamatinya tanpa
+ * mem-patch node_modules adalah membungkus console.error selama socket hidup.
+ *
+ * Pembungkus ini HARUS transparan: semua argumen diteruskan apa adanya ke
+ * console.error asli, nilai balik dipertahankan, dan setiap error di dalam
+ * penangkap ditelan (telemetri tidak boleh menggagalkan jalur pesan).
+ *
+ * @param {object} st state socket
+ * @param {RegExp} pattern pola nama error yang dianggap kegagalan dekripsi
+ * @returns {Function} restore()
+ */
+function installDecryptFailureTrap(st, pattern) {
+  const original = console.error
+  // Penanda agar pembungkus ganda tidak pernah terjadi meski fungsi ini
+  // dipanggil dua kali karena bug lain di kemudian hari.
+  if (original.__alitaDecryptTrap) return () => {}
+
+  const wrapped = function (...args) {
+    try {
+      const text = args
+        .map((a) => {
+          if (typeof a === 'string') return a
+          if (a && typeof a === 'object' && a.message) return String(a.message)
+          return ''
+        })
+        .join(' ')
+      if (pattern.test(text)) {
+        const reason = text.replace(/\s+/g, ' ').trim().slice(0, 200)
+        onDecryptFailureDetected(st, reason)
+      }
+    } catch {
+      // abaikan: instrumentasi tidak boleh mengganggu dekripsi
+    }
+    return original.apply(console, args)
+  }
+  wrapped.__alitaDecryptTrap = true
+
+  console.error = wrapped
+  return () => {
+    // Hanya pulihkan bila yang terpasang masih pembungkus ini — kalau ada
+    // pembungkus lain di atasnya, jangan cabut milik orang lain.
+    if (console.error === wrapped) console.error = original
+  }
+}
+
+/**
  * v4.6.21 — Hitung kegagalan dekripsi per (tenant, slot) sejak connect terakhir.
  * Dipakai untuk meng-escalate ke systemLog setelah melewati ambang, supaya sesi
  * kripto yang rusak tidak lagi lolos sebagai "Connected" tanpa jejak.
@@ -1847,6 +1992,25 @@ function noteInbound(st) {
   }
 }
 
+// ═══ v4.6.27 — penghitung badai ack-status ═════════════════════════
+//
+// Menyimpan stempel waktu putus-terakhir per socket (bukan per tenant), lalu
+// menjawab: apakah jumlah putus ack-status dalam jendela 1 jam sudah melewati
+// ambang? Dipakai cabang `benignStatusAck` untuk memilih antara reconnect instan
+// (gangguan biasa) atau backoff biasa + alarm (server memutus siklus penuh).
+//
+// Sengaja TIDAK memakai array panjang: cukup simpan yang masih di dalam jendela.
+function noteBenignAck(st) {
+  if (!st) return 0
+  const now = Date.now()
+  if (!Array.isArray(st.benignAckAt)) st.benignAckAt = []
+  st.benignAckAt.push(now)
+  // buang yang sudah keluar jendela
+  const cutoff = now - BENIGN_ACK_STORM_WINDOW_MS
+  while (st.benignAckAt.length && st.benignAckAt[0] < cutoff) st.benignAckAt.shift()
+  return st.benignAckAt.length
+}
+
 /** Jadwalkan pemeriksaan tuli berkala selama socket hidup. */
 function scheduleDeafCheck(st) {
   if (!st) return
@@ -1869,6 +2033,19 @@ function stopDeafCheck(st) {
   if (st && st.deafTimer) {
     clearInterval(st.deafTimer)
     st.deafTimer = null
+  }
+  // v4.6.27 — lepas intip console.error milik socket ini. Tanpa ini pembungkus
+  // akan menumpuk setiap reconnect (73x dalam 3 hari) dan tiap lapisan
+  // menghitung kegagalan yang sama, sehingga counter membengkak palsu.
+  if (st && Array.isArray(st.__restoreConsoleError)) {
+    for (const restore of st.__restoreConsoleError) {
+      try {
+        restore()
+      } catch {
+        // tidak fatal
+      }
+    }
+    st.__restoreConsoleError = []
   }
 }
 
