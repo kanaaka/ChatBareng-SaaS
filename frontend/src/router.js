@@ -103,8 +103,10 @@ router.beforeEach((to, from, next) => {
   import('./utils/subscription').then(({ isTenantLocked, fmtDateId }) => {
     const locked = isTenantLocked(auth.user)
     if (locked) {
-      const publicPaths = ['/login']
-      const allowedWhileLocked = ['Dashboard', 'ChatDetail', 'Login']
+      // v4.6.19b — halaman publik legal WAJIB tetap terbuka walau tenant terkunci:
+      // reviewer Meta / pengunjung tanpa akun tidak boleh ter-redirect ke /login.
+      const publicPaths = ['/login', '/privacy', '/data-deletion', '/guidebook']
+      const allowedWhileLocked = ['Dashboard', 'ChatDetail', 'Login', 'Privacy', 'DataDeletion', 'Guidebook']
       if (!allowedWhileLocked.includes(to.name) && !publicPaths.includes(to.path)) {
         import('./stores/toast').then(({ useToastStore }) => {
           try {

@@ -33,9 +33,12 @@
 
       <section v-for="s in t.sections" :key="s.heading" class="m3-card p-5 sm:p-6 mb-4">
         <h2 class="text-lg font-semibold mb-2">{{ s.heading }}</h2>
-        <p v-for="(p, i) in s.paragraphs" :key="'p'+i" class="text-sm mb-2 leading-relaxed">
-          {{ p }}
-        </p>
+        <!-- v4.6.19b — paragraphs memakai <strong> penekanan. Sebelumnya dirender
+             dengan {{ p }} sehingga tag bocor sebagai teks mentah ke reviewer Meta.
+             v-html di sini setara dengan bullets di bawah: SELURUH isi adalah string
+             statis yang kami tulis sendiri (lihat i18n di bawah), NOL input pengguna,
+             jadi tidak ada permukaan XSS. Jangan pernah isi paragraphs dari API/URL. -->
+        <p v-for="(p, i) in s.paragraphs" :key="'p'+i" class="text-sm mb-2 leading-relaxed" v-html="p"></p>
         <ul v-if="s.bullets" class="legal-list text-sm mt-2">
           <li v-for="(b, i) in s.bullets" :key="'b'+i" v-html="b"></li>
         </ul>
@@ -56,7 +59,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, watchEffect, onBeforeUnmount } from 'vue'
 
 const lang = ref('en') // default Inggris: halaman ini untuk reviewer Meta
 const toggleLang = () => { lang.value = lang.value === 'id' ? 'en' : 'id' }
@@ -148,7 +151,7 @@ const CONTENT = {
       {
         heading: 'Security',
         paragraphs: [
-          'Message content is stored encrypted at rest. Access to the system requires an authenticated account, and administrative actions are logged. We restrict access on a need-to-know basis.',
+          'Message text is encrypted at rest using AES-256-GCM; the application refuses to start if the message encryption key is missing. Photos, documents and other files exchanged in chats are also stored encrypted on disk. Access to the system requires an authenticated account, and we restrict access on a need-to-know basis. When we export a full backup archive, its database payloads and chat media files stay encrypted exactly as stored.',
         ],
       },
       {
@@ -252,7 +255,7 @@ const CONTENT = {
       {
         heading: 'Keamanan',
         paragraphs: [
-          'Isi pesan disimpan terenkripsi di penyimpanan. Akses ke sistem memerlukan akun terautentikasi, dan tindakan administratif tercatat dalam log. Kami membatasi akses berdasarkan kebutuhan.',
+          'Teks pesan dienkripsi saat disimpan memakai AES-256-GCM; aplikasi menolak start bila kunci enkripsi pesan tidak tersedia. Foto, dokumen, dan file lain yang dipertukarkan dalam percakapan juga disimpan terenkripsi di disk. Akses ke sistem memerlukan akun terautentikasi, dan kami membatasi akses berdasarkan kebutuhan. Saat kami mengekspor arsip backup penuh, muatan basis data dan file media percakapan di dalamnya tetap terenkripsi seperti saat disimpan.',
         ],
       },
       {
@@ -276,8 +279,19 @@ const CONTENT = {
 
 const t = computed(() => CONTENT[lang.value])
 
-onMounted(() => {
+// v4.6.19b — judul & atribut lang dokumen ikut bahasa yang dipilih.
+// Sebelumnya hanya diset sekali di onMounted, jadi tetap Inggris saat user pilih ID.
+const HTML_LANG = { en: 'en', id: 'id' }
+// Simpan nilai awal supaya halaman lain tidak mewarisi judul/lang halaman legal ini.
+const prevTitle = document.title
+const prevLang = document.documentElement.lang
+watchEffect(() => {
   document.title = t.value.title + ' — ChatBareng'
+  document.documentElement.lang = HTML_LANG[lang.value] || 'id'
+})
+onBeforeUnmount(() => {
+  document.title = prevTitle
+  document.documentElement.lang = prevLang || 'id'
 })
 </script>
 

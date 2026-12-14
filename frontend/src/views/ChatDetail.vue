@@ -344,7 +344,8 @@
     </div>
 
     <!-- Messages -->
-    <div ref="messagesContainer" class="flex-1 overflow-y-auto overscroll-contain p-4 space-y-2">
+    <!-- v4.6.18 — overflow-x-hidden: quote/media panjang tak boleh bikin scroll horizontal di mobile -->
+    <div ref="messagesContainer" class="flex-1 overflow-y-auto overflow-x-hidden overscroll-contain p-4 space-y-2">
       <div v-if="loadingMessages" class="text-center text-gray-400">Loading messages...</div>
       <!-- v0.14.4 — overlay transparan utk tutup popover peserta (klik-luar) -->
       <div v-if="senderMenu.msgId" class="fixed inset-0 z-10" @click.stop="closeSenderMenu"></div>
@@ -466,11 +467,11 @@
         <button
           v-if="msg.quoted"
           type="button"
-          :class="['mb-1 flex items-stretch gap-1.5 rounded border-l-4 max-w-[280px] text-left', msg.direction === 'in' ? 'bg-gray-50 border-blue-400' : 'bg-black/5 border-emerald-500']"
+          :class="['mb-1 flex w-full min-w-0 items-stretch gap-1.5 rounded border-l-4 text-left', msg.direction === 'in' ? 'bg-gray-50 border-blue-400' : 'bg-black/5 border-emerald-500']"
           @click="msg.quoted.dbMessageId ? $emit('jump-to', msg.quoted.dbMessageId) : undefined"
         >
-          <span class="py-1 pl-1.5 flex items-start text-xs leading-4 opacity-70">{{ quoteTypeIcon(msg.quoted.type) }}</span>
-          <span class="py-1 pr-2 min-w-0">
+          <span class="shrink-0 py-1 pl-1.5 flex items-start text-xs leading-4 opacity-70">{{ quoteTypeIcon(msg.quoted.type) }}</span>
+          <span class="py-1 pr-2 min-w-0 flex-1 overflow-hidden">
             <span class="block text-xs font-medium text-blue-700 truncate">{{ quoteAuthorLabel(msg.quoted) }}</span>
             <span class="block text-xs text-gray-600 truncate">{{ msg.quoted.snippet || '[Media]' }}</span>
           </span>
@@ -482,7 +483,7 @@
         <!-- Media display -->
         <div v-if="msg.mediaType === 'image'" class="mb-1 relative group">
           <img :src="mediaUrl(msg)" alt="image"
-            class="rounded-lg max-w-[300px] w-full h-auto cursor-pointer"
+            class="rounded-lg max-w-full w-[300px] h-auto cursor-pointer"
             @click="openLightbox(msg)" />
           <button
             @click="downloadMedia(msg)"
@@ -494,14 +495,14 @@
           </button>
         </div>
         <div v-else-if="msg.mediaType === 'video'" class="mb-1">
-          <video controls :src="mediaUrl(msg)" class="rounded-lg max-w-[300px] w-full"></video>
+          <video controls :src="mediaUrl(msg)" class="rounded-lg max-w-full w-[300px]"></video>
         </div>
         <div v-else-if="msg.mediaType === 'audio'" class="mb-1">
-          <audio controls :src="mediaUrl(msg)" class="w-full max-w-[300px]"></audio>
+          <audio controls :src="mediaUrl(msg)" class="w-full max-w-full"></audio>
         </div>
         <div v-else-if="msg.mediaType === 'sticker'" class="mb-1 relative group">
           <img :src="mediaUrl(msg)" alt="sticker"
-            class="rounded-lg max-w-[200px] w-full h-auto cursor-pointer"
+            class="rounded-lg max-w-full w-[200px] h-auto cursor-pointer"
             @click="openLightbox(msg)" />
         </div>
         <div v-else-if="msg.mediaType === 'document'" class="mb-1">

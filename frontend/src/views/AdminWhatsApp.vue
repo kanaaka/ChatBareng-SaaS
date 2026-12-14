@@ -123,8 +123,16 @@
               </button>
               <button v-if="s.status?.qrNeeded" @click="fetchQRSlot(s)" class="px-3 py-1.5 bg-gray-100 text-gray-700 rounded-lg text-sm hover:bg-gray-200">Refresh QR</button>
               <!-- v3.9.4 — tombol logout per nomor kembali (QA #1): POST /api/wa/logout
-                   per-slot — beda dgn reconnect (reconnect TIDAK menghapus sesi) -->
-              <button v-if="s.status?.connected" @click="logoutSlot(s)" class="px-3 py-1.5 bg-orange-100 text-orange-700 rounded-lg text-sm hover:bg-orange-200">Logout WA</button>
+                   per-slot — beda dgn reconnect (reconnect TIDAK menghapus sesi)
+                   v4.6.20 — syarat v-if DIPERBAIKI. Sebelumnya hanya `connected`, sehingga
+                   tombol justru HILANG saat paling dibutuhkan (reconnecting/failed akibat
+                   HTTP 405 "client too old"). Reconnect tidak menghapus sesi, jadi tombol
+                   reset sesi harus selalu tersedia kecuali saat socket sedang connect. -->
+              <button
+                v-if="showResetButton(s)"
+                @click="logoutSlot(s)"
+                class="px-3 py-1.5 bg-orange-100 text-orange-700 rounded-lg text-sm hover:bg-orange-200"
+              >{{ resetButtonLabel(s) }}</button>
               <button
                 v-if="s.slot !== 0"
                 @click="removeSlot(s)"
@@ -498,7 +506,38 @@ async function setWaMode(mode) {
   }
 }
 
-// v3.9.4 — logout WhatsApp per slot (QA #1): hapus sesi nomor itu (QR rescan),
+// v4.6.20 — tombol reset/logout harus muncul di SEMUA status kecuali saat
+// socket sedang melakukan handshake atau QR sudah menunggu di-scan. Kasus nyata
+// 2026-12-01: tenant stuck di `reconnecting`/`failed` akibat HTTP 405 (versi WA
+// Web kedaluwarsa) — justru kondisi yang butuh reset, tapi tombol lama
+// (`v-if="connected"`) malah menyembunyikannya.
+//
+// PENTING: payload /api/wa/status & event wa_status hanya membawa
+//   { connected, qrNeeded, state, phoneNumber, baileysVersion, slot, disabled }
+// (lihat broadcastWaStatus & getStatusForTenant di src/wa/pool.js).
+// Flag `reconnecting`/`failed`/`clientTooOld` TIDAK ada di payload — sumber
+// kebenaran status adalah string `state`. Jangan cek boolean yang tidak dikirim.
+//
+// v4.6.20b (audit): state `open` TIDAK disembunyikan. Saat connected, admin tetap
+// butuh logout/ganti nomor — khususnya Slot 0 yang tidak punya tombol "Hapus
+// Nomor". Menyembunyikannya di `open` akan meregresi QA #1 (v3.9.4).
+const RESET_HIDDEN_STATES = ['connecting', 'qr', 'disabled']
+
+function showResetButton(s) {
+  const st = s.status || {}
+  if (st.disabled) return false // WA_DISABLED=1 — tidak ada socket sama sekali
+  const state = st.state || (st.connected ? 'open' : 'disconnected')
+  return !RESET_HIDDEN_STATES.includes(state)
+}
+
+// v4.6.20 — label tombol menyesuaikan konteks: saat connected ini "logout",
+// saat bermasalah ini "reset sesi". Aksi backend-nya sama (hapus sesi + QR ulang).
+function resetButtonLabel(s) {
+  const state = (s.status || {}).state
+  return state === 'open' || (s.status || {}).connected ? 'Logout WA' : 'Reset Sesi WA'
+}
+
+// v4.6.20 — logout WhatsApp per slot (QA #1): hapus sesi nomor itu (QR rescan),
 // slot & kuota TETAP ADA — beda dgn "Hapus Nomor" (slot ikut dilepas).
 async function logoutSlot(s) {
   const ok = await confirmAction({

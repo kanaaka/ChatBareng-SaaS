@@ -26,6 +26,7 @@ const {
   makeCacheableSignalKeyStore,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   Browsers,
   downloadMediaMessage,
   USyncQuery,
@@ -49,8 +50,83 @@ const { relinkOrphanContact } = require('../utils/contactRelink')
 // utk tenant 1 nomor (spec §0 HARD RULE).
 const pool = new Map()
 
+// v4.6.21 — penghitung kegagalan dekripsi per (tenant, slot) untuk sesi berjalan.
+// Dipakai mendeteksi sesi kripto rusak (badSession) yang tidak terlihat dari
+// status connection: socket terbuka, tapi semua pesan masuk gagal dibaca.
+const decryptFailureCounts = new Map()
+
+// ═══ v4.6.22 — stream error `ack` kelas status BUKAN gangguan koneksi ═══
+//
+// Kasus nyata 2026-12-07 (tenant-8, tenant-10, slot-1 tenant Parahita): koneksi
+// diputus server setiap ~47-50 menit, 81x per 24 jam, dengan node:
+//   {"tag":"stream:error","attrs":{},"content":[{"tag":"ack","attrs":{
+//      "class":"status","type":"media","id":"AC32A9..."}}]}
+//
+// Baileys memetakannya lewat generics.js:292
+//   statusCode = +(node.attrs.code || CODE_MAP[reason] || badSession)
+// 'ack' tidak ada di CODE_MAP dan node tidak membawa attrs.code, jadi hasilnya
+// jatuh ke 500 (badSession) — angka yang sama dengan sesi kripto rusak.
+//
+// Padahal artinya lain sama sekali: server menolak SATU operasi status (upload
+// media story), bukan menolak sesi. Membalasnya dengan reconnect persis yang
+// membuat pesan pelanggan hilang: selama socket ditutup, pesan yang datang
+// tidak pernah diterima.
+//
+// Jadi node seperti ini dikenali terpisah dan TIDAK dijadikan alasan disconnect.
+// Tag `ack` generik (tanpa class/status) sengaja TIDAK termasuk: itu ack
+// kegagalan nyata dan harus tetap memicu retry.
+function isBenignStatusAckNode(node) {
+  if (!node || node.tag !== 'ack') return false
+  const classAttr = node.attrs && node.attrs.class
+  return typeof classAttr === 'string' && classAttr.toLowerCase() === 'status'
+}
+
 const WA_NOT_CONNECTED_MSG = 'WhatsApp belum terhubung untuk tenant ini'
 const WA_DISABLED_MSG = 'WhatsApp disabled (WA_DISABLED=1) — fitur WA mati di fase 1'
+
+// v4.6.22 — jeda reconnect untuk putus karena ack status/media. Pendek, karena
+// socket perlu dibuka lagi secepatnya supaya pesan pelanggan tidak menumpuk di
+// antrean server. Tidak memakai RECONNECT_DELAYS_MS karena itu sengaja panjang
+// untuk menahan gangguan berulang, sementara kejadian ini bukan gangguan sesi.
+const BENIGN_ACK_RECONNECT_DELAY_MS = 2000
+
+// ═══ v4.6.27 — BATAS reconnect ack-status + alarm deranya ═══════════════
+//
+// Kenapa ini ada. v4.6.22 memberi jalur `ack class=status` reconnect 2 detik
+// TANPA hitungan dan TANPA backoff (lihat cabang `benignStatusAck` di bawah:
+// `return` sebelum scheduleReconnect, jadi RECONNECT_DELAYS_MS dan
+// MAX_RECONNECT_ATTEMPTS tidak berlaku). Niatnya benar saat ditulis: satu ack
+// status bukan kerusakan sesi.
+//
+// Masalahnya terukur di produksi 2026-12-09..11: server memutus SIKLUS PENUH
+// tiap ~50 menit, jadi reconnect instan terjadi 73x dalam 3 hari. Tiap
+// reconnect memuat ulang state Signal dari disk; bila penulisan belum selesai,
+// yang dimuat versi dengan chainKey.counter mundur -> fillMessageKeys tidak
+// mengisi -> MessageCounterError 'Key used already or never filled'
+// (libsignal/session_cipher.js:232-239). Karena storeRecord hanya dipanggil
+// SETELAH sukses (baris 184), disk tidak pernah maju, dan reconnect berikutnya
+// memutar ulang state mundur yang sama. Hasilnya: tenant-10 slot-1 tuli
+// permanen 12 jam tanpa satu pun pemulihan.
+//
+// Jadi jumlah putus-sejenis itu SENDIRI adalah sinyal: satu-dua kali = gangguan,
+// lebih dari itu = server sedang memutus siklus penuh dan reconnect instan
+// memperburuk keadaan. Lewat ambang, kita pindah ke backoff biasa (yang juga
+// berhenti di MAX_RECONNECT_ATTEMPTS) dan menaikkan alarm supaya admin tahu.
+const BENIGN_ACK_STORM_WINDOW_MS = 60 * 60 * 1000 // 1 jam
+const BENIGN_ACK_STORM_THRESHOLD = 5 // >5x dalam 1 jam = badai, bukan gangguan
+
+// ═══ v4.6.24 — AMBANG "CONNECTED TAPI TULI" ═══════════════════════
+//
+// Berapa lama sesi boleh menyatakan Connected tanpa satu pun pesan masuk
+// sebelum dianggap SUSPEK TULI. Dipilih 25 menit karena:
+//   - Pola reconnect slot-1 adalah ~50 menit, jadi 25 menit = setengah siklus
+//     (cukup awal untuk menangkap kerusakan sebelum klinik buka jam 08:00).
+//   - Trafik normal tenant klinik tidak pernah 25 menit sepi pada jam kerja.
+//   - TIDAK memicu auto-logout / hapus sesi. Kanaka (2026-12-09): "Kasih
+//     Notifikasi kalau nomornya saat sesi terdeteksi rusak." Deteksi saja.
+const DEAF_SUSPECT_MINUTES = 25
+// Jangan periksa sebelum sesi sempat hidup sebentar (hindari alarm saat connect).
+const DEAF_CHECK_INTERVAL_MS = 5 * 60 * 1000
 
 // Reconnect backoff: 5s → 10s → 30s → 60s → 60s, MAX 5x lalu berhenti
 // (status 'failed'). JANGAN infinite loop reconnect.
@@ -83,11 +159,47 @@ function tenantState(tenantId, slot = 0) {
       connectionState: 'disconnected',
       phoneNumber: null,
       baileysVersion: null,
+      // v4.6.20 — alasan kegagalan terakhir, disurfacekan ke /api/wa/status
+      // supaya admin tenant melihat penyebabnya, bukan hanya 'failed'.
+      lastError: null,
+      // v4.6.21 — penyebab disconnect spesifik ('badSession'), dipakai UI untuk
+      // membedakan logout biasa dari sesi kripto rusak.
+      lastDisconnectReason: null,
+      // v4.6.20 — versi WA Web terakhir yang benar-benar diterima dari sumber
+      // tepercaya; dipakai isVersionLikelyCurrent() untuk mengklasifikasi 405.
+      knownGoodVersion: null,
       reconnectTimeoutId: null,
       reconnectAttempts: 0,
       isConnecting: false,
       manualDisconnect: false,
       saveCreds: null,
+      // ═══ v4.6.24 — deteksi "Connected tapi tuli" ═══════════════════
+      //
+      // Kasus 2026-12-07..09 (tenant-10 Parahita SLOT-1, nomor 26888): sesi
+      // melaporkan "Connected sebagai +62..." tapi TIDAK SATU PUN pesan masuk
+      // selama berjam-jam. Terukur dari log produksi:
+      //   - 64 siklus connect slot-1 dalam rentang 7-9 Des.
+      //   - 50 dari 64 siklus: 0 pesan masuk, 0 receipts.
+      //   - Setelah scan QR ulang (8 Des 12:26 WIB), inbound benar-benar mati
+      //     lagi pada 8 Des 20:49 WIB — bertahan hanya 8 jam 22 menit.
+      //   - Slot-0 (nomor 28880) di tenant yang sama: normal terus.
+      //
+      // Akar masalah: reconnect ack (~tiap 50 menit, delay 2 detik, TANPA
+      // hitung attempt) memuat ulang auth state dari disk, dan saveCreds
+      // bersifat fire-and-forget. Akibatnya state kripto yang lebih maju di
+      // memori bisa tertimpa versi basi di disk -> Bad MAC / MessageCounterError
+      // -> Baileys membuang pesan gagal-dekripsi SEBELUM messages.upsert,
+      // sehingga aplikasi tidak punya jejak apa pun dan status tetap hijau.
+      //
+      // Perbaikan di sini bukan menyembuhkan kripto (itu wewenang Baileys),
+      // tapi MEMBUAT KEADAAN TULI TERLIHAT: catat kapan pesan terakhir benar-
+      // benar masuk, dan naikkan alarm bila Connected terlalu lama tanpa inbound.
+      lastInboundAt: null,       // epoch ms pesan masuk terakhir (any slot)
+      lastInboundCycleAt: null,  // epoch ms saat siklus connect berjalan mulai
+      inboundInCycle: 0,         // jumlah pesan masuk pada siklus berjalan
+      deafAlerted: false,        // sudah di-alert untuk siklus ini?
+      deafTimer: null,           // timer pemeriksa tuli
+      connectedAt: null,         // epoch ms saat 'Connected' terakhir
       // v3.5 — in-memory Set per socket: LID yang sudah pernah dikirim
       // requestPhoneNumber (hindari spam). Reset saat connect (reconnect baru).
       requestPhoneSentSet: new Set(),
@@ -241,6 +353,21 @@ async function connectAllTenants() {
  * (atau TenantNumber.waSessionDir eksplisit). Guard double-connect per-slot.
  * opts.slot default 0 — SEMUA caller lama tidak berubah (zero change §0).
  */
+/**
+ * v4.6.20 — Apakah versi WA Web yang kita pakai kemungkinan sudah mutakhir?
+ *
+ * Dipakai HANYA untuk mengklasifikasi HTTP 405: 405 dari WhatsApp biasanya berarti
+ * "client too old", tapi proxy/gangguan layanan juga bisa memberi 405. Kalau versi
+ * kita terbukti diambil dari sw.js WhatsApp yang live, kita tidak boleh langsung
+ * menyerah — lebih baik retry sebagai error transien.
+ *
+ * @returns {boolean} true bila versi tersimpan berasal dari sumber live.
+ */
+function isVersionLikelyCurrent() {
+  return !!(global.__waWebVersionFromLiveSource && global.__waWebVersionFetchedAt &&
+    Date.now() - global.__waWebVersionFetchedAt < 24 * 60 * 60 * 1000)
+}
+
 async function connectTenant(tenantId, opts = {}) {
   if (config.waDisabled) {
     throw new Error(WA_DISABLED_MSG)
@@ -266,6 +393,20 @@ async function connectTenant(tenantId, opts = {}) {
   }
   if (st.sock && ['connecting', 'qr', 'open'].includes(st.connectionState)) {
     return st // sudah hidup — jangan double-connect
+  }
+
+  // v4.6.27 — lepas intip console.error sisa socket sebelumnya. Teardown tidak
+  // selalu lewat stopDeafCheck (mis. jalur reconnect sukses), jadi pembersihan
+  // di sini yang menjamin tepat satu pembungkus aktif per socket.
+  if (Array.isArray(st.__restoreConsoleError) && st.__restoreConsoleError.length) {
+    for (const restore of st.__restoreConsoleError) {
+      try {
+        restore()
+      } catch {
+        // tidak fatal
+      }
+    }
+    st.__restoreConsoleError = []
   }
   if (st.reconnectTimeoutId) {
     clearTimeout(st.reconnectTimeoutId)
@@ -302,27 +443,177 @@ async function connectTenant(tenantId, opts = {}) {
   fs.mkdirSync(sessionDir, { recursive: true })
   if (slot === 0) await ensureSlot0Row(tid, sessionDir)
 
+  // ═══ v4.6.26 — FLUSH STATE LAMA KE DISK SEBELUM MEMBACA ULANG ═══════
+  //
+  // useMultiFileAuthState() di bawah membaca creds.json dari DISK. Kalau
+  // socket sebelumnya masih punya tulisan yang belum selesai, pembacaan ini
+  // mendapat ratchet/prekey yang lebih tua dari yang sudah dipakai -> pesan
+  // berikutnya gagal ('Key used already' / Bad MAC) walau koneksi terlihat
+  // sehat. Jadi tunggu simpanan terakhir selesai dulu, baru buka sesi baru.
+  if (typeof st.persistCreds === 'function') {
+    try {
+      await st.persistCreds()
+    } catch (e) {
+      logErr(tid, slot, '[v4.6.26] flush creds sebelum connect gagal (lanjut):', e.message)
+    }
+  }
+
   const { state, saveCreds } = await useMultiFileAuthState(sessionDir)
   st.saveCreds = saveCreds
 
+  // v4.6.20 — WA Web version resolution (fix outage 2026-12-01, 405 "client too old").
+  //
+  // Baileys punya DUA fungsi versi, dan keduanya beda sumber:
+  //   fetchLatestBaileysVersion() → baca baris ke-7 src/Defaults/index.ts di branch
+  //                                 `master` repo GitHub WhiskeySockets/Baileys.
+  //                                 Sumber ini BASI: terakhir diubah 2026-07-26 dan
+  //                                 masih 1043857760 sampai hari ini.
+  //   fetchLatestWaWebVersion()   → baca `client_revision` di
+  //                                 https://web.whatsapp.com/sw.js (sumber asli WA).
+  //                                 Per 2026-12-01: 1056633114.
+  //
+  // Versi sebelumnya memanggil fetchLatestBaileysVersion() sehingga SELALU dapat
+  // angka kedaluwarsa tanpa error apa pun (tidak ada log yang muncul) — WA lalu
+  // menolak semua connect dengan statusCode 405 dan retry 5x tetap gagal.
+  //
+  // PENTING (v4.6.20b — hasil audit): fetchLatestWaWebVersion() dan
+  // fetchLatestBaileysVersion() di Baileys membungkus seluruh body-nya dengan
+  // try/catch internal dan TIDAK PERNAH reject. Saat fetch gagal mereka
+  // me-resolve { version: baileysVersion, isLatest: false, error } — yaitu
+  // angka HARDCODED basi. Jadi `catch` di sini hanya kena timeout, dan tanpa
+  // pemeriksaan isLatest kita akan menimpa st.baileysVersion yang valid dengan
+  // versi basi. Karena itu setiap hasil WAJIB dicek isLatest-nya.
   let version = st.baileysVersion
-  try {
-    const fetched = await Promise.race([
-      fetchLatestBaileysVersion(),
-      new Promise((_, rej) => setTimeout(() => rej(new Error('version fetch timeout')), 15000)),
-    ])
-    version = fetched.version
-    st.baileysVersion = version
-  } catch (e) {
-    log(tid, 'fetchLatestBaileysVersion gagal, lanjut tanpa version override:', e.message)
+
+  // Helper: race dengan timer yang SELALU dibersihkan (hindari timer menggantung).
+  const withTimeout = (promise, ms, label) => {
+    let timer
+    const timeout = new Promise((_, rej) => {
+      timer = setTimeout(() => rej(new Error(`${label} timeout ${ms}ms`)), ms)
+    })
+    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
   }
 
-  const logger = P({ level: 'warn' })
+  // Sumber 1 — WA Web asli (real-time). Terima hanya bila isLatest=true.
+  let fromWaWeb = false
+  let versionFromGithub = false
+  try {
+    const fetched = await withTimeout(fetchLatestWaWebVersion(), 15000, 'wa-web-version')
+    if (fetched?.isLatest && fetched.version) {
+      version = fetched.version
+      st.baileysVersion = version
+      st.knownGoodVersion = version
+      fromWaWeb = true
+      // v4.6.20 — penanda bahwa versi kita berasal dari sumber live WhatsApp.
+      // isVersionLikelyCurrent() memakainya untuk memutuskan apakah 405 berarti
+      // "client too old" (versi basi) atau gangguan transien.
+      global.__waWebVersionFromLiveSource = true
+      global.__waWebVersionFetchedAt = Date.now()
+    } else {
+      logErr(tid, slot, 'fetchLatestWaWebVersion tidak yakin versi terbaru:', fetched?.error?.message || 'unknown')
+    }
+  } catch (e) {
+    logErr(tid, slot, 'fetchLatestWaWebVersion gagal:', e.message)
+  }
+
+  // Sumber 2 — cadangan GitHub (hanya bila sumber 1 tidak memberi hasil pasti).
+  if (!fromWaWeb) {
+    try {
+      const fallback = await withTimeout(fetchLatestBaileysVersion(), 15000, 'baileys-version')
+      if (fallback?.isLatest && fallback.version) {
+        version = fallback.version
+        st.baileysVersion = version
+        versionFromGithub = true
+        log(tid, slot, 'Versi dari cadangan GitHub:', version.join('.'))
+      } else {
+        logErr(tid, slot, 'fetchLatestBaileysVersion juga tidak yakin; pakai versi tersimpan:', fallback?.error?.message || 'unknown')
+      }
+    } catch (e2) {
+      logErr(tid, slot, 'Semua sumber versi gagal; pakai versi tersimpan/default:', e2.message)
+    }
+  }
+  // v4.6.20b (audit Haiku) — Kalau TIDAK ada sumber yang memberi versi pasti,
+  // kita akan connect dengan versi tersimpan/default yang mungkin sudah basi.
+  // Itu kondisi yang pada 2026-12-01 menghasilkan outage SENYAP: log bersih,
+  // aplikasi mati, dan gejalanya baru terlihat sebagai 405 di lapisan bawah.
+  // Karena itu kondisi ini WAJIB masuk systemLog (bukan cuma logErr) supaya
+  // muncul di halaman log sistem dan bisa ditindaklanjuti sebelum user kena.
+  if (!fromWaWeb && !versionFromGithub && !st.baileysVersion) {
+    void systemLog.logError(
+      'WA versi tidak terverifikasi — semua sumber versi gagal dan tidak ada versi tersimpan. '
+        + 'Koneksi akan memakai default library yang mungkin kedaluwarsa dan berisiko HTTP 405.',
+      { module: 'wa', tenantId: tid, slot }
+    )
+  } else if (!fromWaWeb && !versionFromGithub) {
+    // Ada versi tersimpan, tapi bukan dari sumber live pada percobaan ini.
+    // Tetap catat: ini peringatan dini sebelum outage berikutnya.
+    logErr(tid, slot, 'Versi WA tidak dapat diverifikasi dari sumber live; memakai versi tersimpan:', (version || []).join('.'))
+  }
+  // v4.6.20 — SELALU log versi yang dipakai. Tanpa ini, outage seperti 2026-12-01
+  // tidak terdeteksi karena log bersih padahal versi sudah kedaluwarsa.
+  if (version) log(tid, slot, 'WA Web version:', version.join('.'))
+
+  // ═══ v4.6.27 — TANGKAP KEGAGALAN DEKRIPSI DI SUMBER YANG BENAR ═══
+  //
+  // v4.6.22 memasang pino hook (`logMethod`) di sini dengan pola
+  // /Failed to decrypt message with any known session/. Itu TIDAK PERNAH
+  // terpanggil, dan audit forensik 2026-12-12 membuktikan kenapa:
+  //
+  //   libsignal/session_cipher.js:147  console.error("Session error:" + e)
+  //   libsignal/session_cipher.js:151  console.error("Failed to decrypt message ...")
+  //
+  // Keduanya `console.error` LANGSUNG, bukan logger pino. pino hook hanya
+  // mengintersep logger.warn/error/info yang dilewatkan Baileys; console.*
+  // melewati pino sepenuhnya. Jadi 12 MessageCounterError di produksi
+  // (9-11 Des) tidak menaikkan counter sama sekali -> alarm `sesi kripto
+  // RUSAK` tidak pernah menyala -> kita buta selama 3 hari.
+  //
+  // Perbaikan: intip console.error pada jendela hidup socket ini, hitung hanya
+  // pola yang memang dilempar libsignal, lalu teruskan ke console.error asli.
+  // Pemasangan/pelepasan dijaga supaya tidak menumpuk saat reconnect.
+  //
+  // Pola sengaja mencakup tiga keluarga error yang berbeda, karena masing-masing
+  // berarti hal lain: MessageCounterError (ratchet/counter), Bad MAC (kunci
+  // tidak cocok), dan 'No session record' / 'No matching sessions' (sesi hilang).
+  //
+  // PENTING: saat libsignal melempar objek Error, `err.message` HANYA berisi teks
+  // pesannya — nama kelas (MessageCounterError) tidak ikut. Jadi teks polos
+  // 'Key used already or never filled' WAJIB cocok juga, kalau tidak kita
+  // mengulang kesalahan v4.6.22: alarm ada, kabel tidak tersambung.
+  const DECRYPT_ERR_PATTERN = /MessageCounterError|Key used already or never filled|Bad MAC|No session record|No matching sessions found/i
+  const restoreConsoleError = installDecryptFailureTrap(st, DECRYPT_ERR_PATTERN)
+  if (!st.__restoreConsoleError) st.__restoreConsoleError = []
+  st.__restoreConsoleError.push(restoreConsoleError)
+
+  const logger = P({
+    level: 'warn',
+    hooks: {
+      logMethod(args, method) {
+        try {
+          const text = args.map((a) => (typeof a === 'string' ? a : '')).join(' ')
+          // Jalur kedua: Baileys decode-wa-message.js:296 memang memanggil
+          // logger.error(ctx, 'failed to decrypt message'). String-nya lowercase
+          // dan TIDAK memuat nama error, jadi cocokkan dua-duanya.
+          if (DECRYPT_ERR_PATTERN.test(text) || /failed to decrypt message/i.test(text)) {
+            const first = args.find((a) => a && typeof a === 'object')
+            const reason = first && first.message ? String(first.message) : text.slice(0, 200)
+            onDecryptFailureDetected(st, reason)
+          }
+        } catch {
+          // logging tidak boleh pernah menggagalkan jalur pesan
+        }
+        return method.apply(this, args)
+      },
+    },
+  })
 
   const sock = makeWASocket({
     auth: {
       creds: state.creds,
-      keys: makeCacheableSignalKeyStore(state.keys, logger),
+      // v4.6.26 — cache DIPERTAHANKAN lintas reconnect (lihat getSignalKeyCache).
+      // Sebelumnya setiap socket membuat cache baru -> ratchet/session hilang
+      // tiap ~50 menit -> 'No session record' palsu -> session dihapus -> tuli.
+      keys: makeCacheableSignalKeyStore(state.keys, logger, getSignalKeyCache(tid, slot)),
     },
     logger,
     // v3.2 — browser kanonik (lesson v0.13.8b): nama custom → IQ 400 di pairing
@@ -353,10 +644,21 @@ async function connectTenant(tenantId, opts = {}) {
     try {
       const { connection, lastDisconnect, qr } = update
 
+      // ═══ v4.6.24 — sesi BENAR-BENAR BARU: reset hitungan dekripsi ═══
+      //
+      // Hanya di sini (QR muncul = sesi lama sudah tidak dipakai) hitungan
+      // kegagalan dekripsi boleh direset. Sebelum v4.6.24 reset terjadi pada
+      // setiap 'open', termasuk reconnect transien tiap ~50 menit — yang
+      // membuat alarm dekripsi mustahil menyala (lihat catatan di 'open').
       if (qr) {
         st.currentQR = qr
         st.connectionState = 'qr'
         st.isConnecting = false
+        st.deafSuspect = false
+        st.deafAlerted = false
+        st.lastInboundAt = null
+        resetDecryptFailures(tid, slot) // v4.6.24 — sesi baru, hitungan baru
+        stopDeafCheck(st)
         try {
           const qrDataUrl = await QRCode.toDataURL(qr, { width: 300 })
           broadcastWaStatus(st, { qrDataUrl })
@@ -377,6 +679,27 @@ async function connectTenant(tenantId, opts = {}) {
         st.connectionState = 'open'
         st.isConnecting = false
         st.reconnectAttempts = 0
+        st.lastError = null // v4.6.20 — bersihkan alasan gagal setelah pulih
+        st.lastDisconnectReason = null // v4.6.21 — sesi baru, penyebab lama tidak relevan
+        // ═══ v4.6.24 — JANGAN reset hitungan dekripsi di sini ══════════
+        //
+        // Sebelumnya (v4.6.21): resetDecryptFailures(tid, slot) dipanggil tiap
+        // kali 'open'. Itu MEMATIKAN alarm yang justru dibuat untuk kasus ini:
+        // reconnect ack terjadi ~tiap 50 menit, jadi hitungan tidak pernah
+        // mencapai ambang 3. Bukti produksi 7-9 Des 2026 — 3 hari log:
+        //   0 kemunculan "pesan masuk GAGAL didekripsi", 0 "Bad MAC",
+        //   padahal inbound slot-1 mati total sejak 8 Des 20:49 WIB.
+        // Komentar v4.6.22 di atas sudah mengakui: "Alarmnya ada, kabelnya
+        // tidak tersambung."
+        //
+        // Hitungan sekarang HANYA di-reset ketika sesi benar-benar baru (pairing
+        // QR berhasil), lewat resetDecryptFailures() di handler 'qr'->pairing
+        // sukses. Reconnect transien TIDAK lagi menghapus bukti kerusakan.
+        st.connectedAt = Date.now()
+        st.lastInboundCycleAt = Date.now()
+        st.inboundInCycle = 0
+        st.deafAlerted = false
+        scheduleDeafCheck(st)
         try {
           st.phoneNumber = sock.user?.id?.split(':')[0] || null
         } catch {
@@ -402,11 +725,195 @@ async function connectTenant(tenantId, opts = {}) {
           ? lastDisconnect.error.output.statusCode
           : undefined
         const loggedOut = statusCode === DisconnectReason.loggedOut
+        // v4.6.20 — 405 = WA menolak klien di level WebSocket (HTTP upgrade).
+        // Penyebab paling umum: versi WA Web kedaluwarsa (klien dianggap terlalu
+        // tua). Tetapi 405 juga bisa datang dari proxy/gangguan layanan, jadi
+        // jangan melakukan fail-fast buta: anggap terminal HANYA bila versi yang
+        // kita pakai memang lebih rendah dari versi WA Web terkini.
+        //
+        // v4.6.20b (audit): kalau versi kita sudah mutakhir, 405 diperlakukan
+        // sebagai error transien biasa supaya retry tetap berjalan.
+        const clientTooOld = statusCode === 405 && !isVersionLikelyCurrent()
         st.connectionState = 'close'
+        stopDeafCheck(st) // v4.6.24 — socket tutup, timer tuli tidak relevan
         log(tid, slot, 'Connection closed, statusCode:', statusCode, 'manualDisconnect:', st.manualDisconnect)
 
         if (loggedOut && !st.manualDisconnect) {
           await handleLoggedOut(st)
+          return
+        }
+
+        if (clientTooOld && !st.manualDisconnect) {
+          st.reconnectAttempts = 0
+          st.connectionState = 'failed'
+          st.lastError = 'client too old (HTTP 405) — versi WA Web library kedaluwarsa'
+          broadcastWaStatus(st, { clientTooOld: true, code: 405, lastError: st.lastError })
+          logErr(tid, slot, 'HTTP 405 client too old — retry dihentikan. Versi WA Web harus diperbarui (v4.6.20+).')
+          void systemLog.logError('WA 405 client too old — versi WA Web kedaluwarsa, retry dihentikan', { module: 'wa', tenantId: tid })
+          return
+        }
+        if (statusCode === 405) {
+          logErr(tid, slot, 'HTTP 405 tapi versi kita sudah mutakhir — diperlakukan sebagai error transien, retry dilanjutkan')
+        }
+
+        // ═══ v4.6.21 — badSession (500): sesi kripto Signal RUSAK ═══
+        //
+        // Kasus nyata 2026-12-01 (tenant-10 slot-1, nomor 26888): server WA
+        // menutup koneksi dengan statusCode 500. Aplikasi lalu reconnect, socket
+        // terbuka, status tampil "Connected" — TAPI sesi Signal di dalamnya sudah
+        // rusak. Akibatnya setiap pesan masuk gagal didekripsi:
+        //     Session error: Error: Bad MAC
+        //     MessageCounterError: Key used already or never filled
+        //     No matching sessions found for message
+        // Pesan-pesan itu DIBUANG di lapisan Baileys, sebelum sempat menyentuh
+        // handler kita — jadi log aplikasi tampak bersih sementara inbound mati
+        // total. Outbound tetap jalan (kita punya key untuk encrypt).
+        //
+        // Gejalanya sangat menyesatkan: admin melihat "Connected" hijau padahal
+        // pelanggan tidak bisa masuk sama sekali. Satu-satunya obat adalah
+        // membangun ulang sesi dari nol (logout + scan QR), karena key yang
+        // bertabrakan tidak bisa "diperbaiki" dengan reconnect.
+        //
+        // Karena itu badSession diperlakukan seperti loggedOut: sesi dihapus dan
+        // QR diminta ulang, bukan retry 5x yang hanya menyembunyikan masalah.
+        const badSession = statusCode === DisconnectReason.badSession
+        // ═══ v4.6.21 — 500 TIDAK SELALU badSession ═══
+        //
+        // Baileys (Utils/generics.js:292) memetakan stream error ke:
+        //   const statusCode = +(node.attrs.code || CODE_MAP[reason] || DisconnectReason.badSession)
+        // Jadi SETIAP stream error tanpa atribut `code` yang tidak ada di CODE_MAP
+        // jatuh ke 500. Diukur langsung terhadap fungsi aslinya:
+        //   tag=connectionClosed tanpa kode -> 500
+        //   tag tak dikenal tanpa kode      -> 500
+        // 'connectionClosed' adalah disconnect normal sehari-hari. Kalau angka 500
+        // dipercaya begitu saja, setiap disconnect biasa akan MENGHAPUS direktori
+        // sesi dan memaksa admin scan QR ulang — jauh lebih merusak daripada bug
+        // yang mau diperbaiki.
+        //
+        // Karena itu 500 hanya dianggap badSession bila ada bukti eksplisit dari
+        // server. Boom membawa node aslinya di `data` (socket.js:795 / :800).
+        const errData = lastDisconnect?.error?.data
+        const rawReasonTag = errData?.tag || null
+        // v4.6.22 — lihat isBenignStatusAckNode(). errData adalah reasonNode
+        // (socket.js:795 mengirim `data: reasonNode`).
+        const benignStatusAck = isBenignStatusAckNode(errData)
+        const explicitCode = errData?.attrs?.code != null ? Number(errData.attrs.code) : null
+        const rawReasonAttr = errData?.reason != null ? Number(errData.reason) : null
+        // Dua jalur Baileys yang sama-sama membawa bukti eksplisit:
+        //   stream:error -> data = reasonNode, node.tag === 'badSession'
+        //   CB:failure   -> data = node.attrs, attrs.reason = kode numerik
+        const isRealBadSession
+          = statusCode === DisconnectReason.badSession
+            && (rawReasonTag === 'badSession'
+              || explicitCode === DisconnectReason.badSession
+              || rawReasonAttr === DisconnectReason.badSession)
+
+        // 500 tanpa bukti = kemungkinan besar fallback. Perlakukan transien.
+        if (badSession && !isRealBadSession) {
+          logErr(tid, slot, `statusCode 500 tanpa bukti badSession (tag=${rawReasonTag || '-'}) — dianggap transien, reconnect`)
+          void systemLog.logWarn(
+            `WA close 500 tanpa tag badSession di tenant ${tid} slot ${slot} (tag: ${rawReasonTag || 'null'}). `
+              + 'Diperlakukan sebagai disconnect transien, sesi TIDAK dihapus.',
+            { module: 'wa', tenantId: tid, meta: { slot, rawReasonTag, explicitCode } }
+          )
+        }
+
+        if (isRealBadSession && !st.manualDisconnect) {
+          logErr(tid, slot, 'HTTP 500 badSession — sesi kripto rusak. Reconnect tidak akan memulihkan; sesi dihapus & QR diminta ulang.')
+          void systemLog.logError(
+            `WA badSession (500) di tenant ${tid} slot ${slot} — sesi kripto rusak, inbound akan mati walau status tampak Connected. Sesi dihapus, perlu scan QR ulang.`,
+            { module: 'wa', tenantId: tid, meta: { slot } }
+          )
+          st.reconnectAttempts = 0
+          st.connectionState = 'failed'
+          st.lastError = 'badSession (HTTP 500) — sesi kripto rusak, perlu scan QR ulang'
+          // Catatan: handleLoggedOut() melakukan broadcast loggedOut di akhir,
+          // jadi broadcast di sini hanya untuk memberi konteks badSession lebih
+          // dulu. Flag disimpan di st supaya getStatusForTenant() tetap bisa
+          // melaporkan penyebab sebenarnya setelah status berubah.
+          st.lastDisconnectReason = 'badSession'
+          broadcastWaStatus(st, { badSession: true, code: 500, lastError: st.lastError, qrNeeded: true })
+          // handleLoggedOut() = logout + hapus direktori sesi + clear waPhone +
+          // broadcast. Persis yang dibutuhkan; tidak perlu duplikasi.
+          await handleLoggedOut(st)
+          // handleLoggedOut menimpa state jadi 'disconnected'; kembalikan ke
+          // 'failed' agar admin melihat kondisi butuh-tindakan, bukan netral.
+          st.connectionState = 'failed'
+          st.lastError = 'badSession (HTTP 500) — sesi kripto rusak, perlu scan QR ulang'
+          broadcastWaStatus(st, { badSession: true, code: 500, qrNeeded: true, lastError: st.lastError })
+          return
+        }
+
+        // ═══ v4.6.22 — putus karena status/ack: sambung lagi, tapi jangan
+        // perlakukan sebagai kerusakan sesi DAN jangan buang pesan yang datang
+        // selama jeda. Lihat isBenignStatusAckNode() untuk latar lengkapnya.
+        //
+        // Tetap reconnect (socket memang sudah ditutup server — kita tidak bisa
+        // mempertahankannya), tapi tanpa alarm palsu, dengan jeda pendek, dan
+        // hitungan reconnect TIDAK dipakai supaya gangguan sesekali tidak
+        // mendorong tenant ke status 'failed' lalu berhenti permanen.
+        if (benignStatusAck && !st.manualDisconnect) {
+          // v4.6.23 — cetak tipe ASLI dari node. Label lama selalu menulis
+          // "(status/media)" apa pun isinya, sehingga saat type sebenarnya
+          // `text` log tetap berbunyi media — ini pernah menyesatkan analisa
+          // produksi (2026-12-07, 16:08:36 tenant-8).
+          const ackType = (errData && errData.attrs && errData.attrs.type) || 'unknown'
+          const ackId = (errData && errData.attrs && errData.attrs.id) || null
+
+          // ═══ v4.6.27 — hitung dulu, baru putuskan jalur recovery ═══
+          // Satu-dua ack status = gangguan normal: reconnect instan 2 detik.
+          // Lebih dari BENIGN_ACK_STORM_THRESHOLD dalam 1 jam = server sedang
+          // memutus siklus penuh. Reconnect instan di kondisi itu justru
+          // memperburuk (state Signal dimuat ulang sebelum penulisan selesai →
+          // MessageCounterError → tuli permanen, lihat catatan di konstanta).
+          const ackCount = noteBenignAck(st)
+          const ackStorm = ackCount > BENIGN_ACK_STORM_THRESHOLD
+
+          if (ackStorm) {
+            logErr(tid, slot, `stream:error ack class=status (status/${ackType}) ke-${ackCount} dalam 1 jam — BADAI, pakai backoff bukan reconnect instan`)
+            void systemLog.logError(
+              `WA tenant ${tid} slot ${slot} diputus server ${ackCount}x dalam 1 jam (ack class=status type=${ackType}). `
+                + 'Reconnect instan dihentikan sementara dan diganti backoff, karena reconnect berulang '
+                + 'sebelum state Signal tertulis tuntas membuat pesan masuk gagal didekripsi (sesi jadi tuli). '
+                + 'Kalau ini berlanjut, sesi slot ini kemungkinan perlu dibangun ulang.',
+              { module: 'wa', tenantId: tid, meta: { slot, type: ackType, id: ackId, ackCountInHour: ackCount } }
+            )
+            st.lastDisconnectReason = null
+            st.lastError = null
+            if (st.reconnectTimeoutId) {
+              clearTimeout(st.reconnectTimeoutId)
+              st.reconnectTimeoutId = null
+            }
+            st.connectionState = 'reconnecting'
+            broadcastWaStatus(st, { benignStatusAck: true, ackStorm: true })
+            // Backoff normal + batas MAX_RECONNECT_ATTEMPTS. Sengaja TIDAK
+            // instan: memberi waktu penulisan state Signal selesai dan server
+            // berhenti memutus siklus.
+            scheduleReconnect(st)
+            return
+          }
+
+          logErr(tid, slot, `stream:error ack class=status (status/${ackType}) bukan sesi rusak — reconnect cepat tanpa hitung percobaan`)
+          void systemLog.logWarn(
+            `WA diputus server karena ack class=status type=${ackType} di tenant ${tid} slot ${slot}. `
+              + 'Ini bukan badSession: sesi tidak dihapus, reconnect dilakukan cepat.',
+            { module: 'wa', tenantId: tid, meta: { slot, type: ackType, id: ackId } }
+          )
+          st.lastDisconnectReason = null
+          st.lastError = null
+          if (st.reconnectTimeoutId) {
+            clearTimeout(st.reconnectTimeoutId)
+            st.reconnectTimeoutId = null
+          }
+          st.connectionState = 'reconnecting'
+          broadcastWaStatus(st, { benignStatusAck: true })
+          st.reconnectTimeoutId = setTimeout(() => {
+            st.reconnectTimeoutId = null
+            connectTenant(st.tenantId, { isReconnect: true, slot: st.slot }).catch((e) => {
+              logErr(tid, slot, 'reconnect (ack status) gagal:', e.message)
+              scheduleReconnect(st)
+            })
+          }, BENIGN_ACK_RECONNECT_DELAY_MS)
           return
         }
 
@@ -471,6 +978,12 @@ async function connectTenant(tenantId, opts = {}) {
     for (const msg of messages) {
       try {
         if (msg.key?.remoteJid === 'status@broadcast') continue
+        // ═══ v4.6.24 — sinyal hidup: ada pesan nyata sampai ke handler ═══
+        // Dicatat SEBELUM gerbang ghost-gate, supaya pesan yang nanti dibuang
+        // (dup/protocol) tetap membuktikan inbound TIDAK tuli. Tanpa ini,
+        // slot yang banyak pesan iklan/protokol akan salah dituduh tuli.
+        // Yang TIDAK dihitung: status@broadcast dan fromMe (pesan kita sendiri).
+        if (!msg.key?.fromMe) noteInbound(st)
         // v4.1.0 — WA Channel (@newsletter) = one-way broadcast — BUKAN percakapan
         // customer (fondasi: v4.0.0c hotfix, QA Kanaka 11:57). Ganti plain-skip →
         // JALUR ARSIP read-only (spec docs/spec-v4.1.0-channels.md §3):
@@ -634,6 +1147,8 @@ async function handleLoggedOut(st) {
   st.currentQR = null
   st.phoneNumber = null
   st.isConnecting = false
+  // v4.6.26 — sesi dibuang, cache signal ikut dibuang (jangan pakai ratchet lama)
+  dropSignalKeyCache(st.tenantId, slot)
   // v3.9 — dir sesi per-slot; slot-0 = Tenant.waSessionDir (kompat)
   let dir
   if (slot === 0) {
@@ -795,6 +1310,13 @@ function getStatusForTenant(tenantId, slot = 0) {
     state: st.connectionState,
     phoneNumber: st.phoneNumber,
     baileysVersion: st.baileysVersion,
+    // v4.6.20 — alasan kegagalan terakhir + penanda versi kedaluwarsa, supaya
+    // admin tenant melihat penyebabnya di UI, bukan hanya badge 'failed'.
+    lastError: st.lastError || null,
+    // v4.6.21 — penyebab disconnect spesifik, supaya UI bisa membedakan
+    // 'loggedOut' (admin logout) dari 'badSession' (sesi kripto rusak).
+    badSession: st.lastDisconnectReason === 'badSession',
+    clientTooOld: st.connectionState === 'failed' && /client too old/i.test(st.lastError || ''),
     disabled: false,
   }
 }
@@ -939,11 +1461,26 @@ function getExtFromMime(mimetype) {
 function unwrapNestedMessage(m) {
   let cur = m
   let guard = 0
-  while (cur && guard < 4) {
+  // v4.6.23 — batas dinaikkan 4 → 8. Ada 8 jenis wrapper yang kini dibuka, jadi
+  // 4 putaran bisa habis sebelum isi nyata tercapai (audit: 5 lapis bersarang
+  // menyisakan associatedChildMessage → pesan di-skip). 8 cukup untuk semua
+  // kombinasi wajar; sisa putaran tetap fail-closed (tidak pernah loop).
+  while (cur && guard < 8) {
     if (cur.ephemeralMessage && typeof cur.ephemeralMessage === 'object' && cur.ephemeralMessage.message) { cur = cur.ephemeralMessage.message; guard++; continue }
     if (cur.viewOnceMessage && typeof cur.viewOnceMessage === 'object' && cur.viewOnceMessage.message) { cur = cur.viewOnceMessage.message; guard++; continue }
     if (cur.viewOnceMessageV2 && typeof cur.viewOnceMessageV2 === 'object' && cur.viewOnceMessageV2.message) { cur = cur.viewOnceMessageV2.message; guard++; continue }
     if (cur.viewOnceMessageV2Extension && typeof cur.viewOnceMessageV2Extension === 'object' && cur.viewOnceMessageV2Extension.message) { cur = cur.viewOnceMessageV2Extension.message; guard++; continue }
+    // v4.6.23 — wrapper yang sebelumnya tidak dibuka. Tanpa ini, isi di dalamnya
+    // tidak pernah terbaca extractText/detectMediaType → body dianggap kosong →
+    // pesan pelanggan di-skip sebagai empty-body-non-media (terbukti hilang 21x
+    // pada 2026-12-07: 0 dari 21 tersimpan di DB).
+    if (cur.editedMessage && typeof cur.editedMessage === 'object' && cur.editedMessage.message) { cur = cur.editedMessage.message; guard++; continue }
+    // v4.6.23 — bentuk proto asli: protocolMessage{type:14, editedMessage:{...}}.
+    // Isi suntingan pelanggan ada di dalam, bukan event protokol murni.
+    if (cur.protocolMessage && typeof cur.protocolMessage === 'object' && cur.protocolMessage.editedMessage) { cur = cur.protocolMessage.editedMessage; guard++; continue }
+    if (cur.groupMentionedMessage && typeof cur.groupMentionedMessage === 'object' && cur.groupMentionedMessage.message) { cur = cur.groupMentionedMessage.message; guard++; continue }
+    // Album WA: anak pesan album membawa payload nyata; induknya hanya header.
+    if (cur.associatedChildMessage && typeof cur.associatedChildMessage === 'object' && cur.associatedChildMessage.message) { cur = cur.associatedChildMessage.message; guard++; continue }
     break
   }
   return cur
@@ -956,7 +1493,12 @@ function detectMediaType(msg) {
   if (m.audioMessage) return 'audio'
   if (m.stickerMessage) return 'sticker'
   if (m.documentMessage) return 'document'
-  // v4.6.16 — documentWithCaption (tipe baru WA Web): dokumen + caption
+  // v4.6.23 — video note (video bulat instan). Sebelumnya tidak dikenali → pesan
+  // pelanggan jatuh ke empty-body-non-media dan hilang dari thread CS.
+  if (m.ptvMessage) return 'video'
+  // v4.6.23 — dokumen + caption yang SUDAH di-unwrap tidak lagi berbentuk
+  // documentWithCaptionMessage (induk sudah dibuka), jadi cukup cek documentMessage
+  // di atas. Baris lama dipertahankan untuk jalur yang tidak lewat unwrap.
   if (m.documentWithCaptionMessage) return 'document'
   return null
 }
@@ -993,6 +1535,28 @@ function extractText(msg) {
       if (pj.selectedReplyId) return `⌗ ${pj.selectedReplyId}`
     } catch { /* paramsJson bukan JSON — abaikan */ }
   }
+  // ═══ v4.6.23 — tipe pesan pelanggan yang sebelumnya TIDAK dikenali ═══
+  // Semua cabang di bawah ini dulu jatuh ke empty-body-non-media dan pesannya
+  // hilang tanpa jejak isi (hanya badge +1). Ditambahkan supaya pesan pelanggan
+  // nyata tidak pernah dibuang karena tipe yang belum dipetakan.
+  if (m.interactiveResponseMessage?.body?.text) return m.interactiveResponseMessage.body.text
+  if (m.listResponseMessage) {
+    const lr = m.listResponseMessage
+    return lr.title || lr.singleSelectReply?.selectedRowId || '📋 pilihan dari daftar'
+  }
+  if (m.orderMessage?.orderId) {
+    const items = Array.isArray(m.orderMessage.orderDetails?.itemList) ? m.orderMessage.orderDetails.itemList.length : 0
+    return `🛒 Pesanan ${m.orderMessage.orderId}${items ? ` (${items} item)` : ''}`
+  }
+  if (m.productMessage?.product?.title) return `🛍️ ${m.productMessage.product.title}`
+  if (m.eventMessage?.name) return `📅 ${m.eventMessage.name}`
+  if (m.groupInviteMessage?.groupName) return `👥 Undangan grup: ${m.groupInviteMessage.groupName}`
+  // CATATAN v4.6.23: cabang editedMessage SENGAJA tidak ada di sini.
+  // Wrapper-nya sudah dibuka oleh unwrapNestedMessage(), sehingga isi suntingan
+  // terbaca lewat cabang biasa di atas. Cabang di level ini justru menimpa isi
+  // nyata (regresi unit-v4616: documentWithCaption berisi caption 'daftar harga'
+  // berubah jadi null). `✏️ pesan diedit` hanya dipakai sebagai jaring terakhir
+  // di gate ingest kalau wrapper-nya benar-benar tak terbuka.
   return null
 }
 
@@ -1024,25 +1588,101 @@ function extractText(msg) {
 // DUA fix, satu gerbang di processIncomingMessage + satu hard-gate di handler
 // messages.upsert (defense-in-depth):
 
+// v4.6.23 — deteksi wrapper pesan diedit.
+// `editedMessage` di proto WA hanya berarti suntingan bila ia membawa isi baru;
+// protocolMessage lain (revoke/ACK/historySync) tetap event protokol murni.
+function isEditedMessageWrapper(m) {
+  const pm = m.protocolMessage
+  // WAProto protocolMessage.type: REVOKE=0, MESSAGE_EDIT=14. Hanya 14 yang
+  // membawa isi suntingan; guard eksplisit ini tahan bila WA menambah tipe
+  // protokol baru yang kebetulan juga punya field editedMessage.
+  if (pm && pm.editedMessage && (pm.type === 14 || pm.type === undefined)) return true
+  // bentuk alternatif: { editedMessage: { message: {...} } }
+  if (m.editedMessage && m.editedMessage.message) return true
+  return false
+}
+
+// v4.6.23 — ambil ID pesan ASLI yang disunting.
+// `protocolMessage.key.id` menunjuk pesan lama; `msg.key.id` adalah ID stanza
+// suntingan. Tanpa memakai ID asli, dedupe tidak akan menemukan baris lama dan
+// suntingan muncul sebagai bubble KEDUA (temuan audit HIGH).
+function extractEditedTargetId(m) {
+  // Bentuk datar: protocolMessage{type:14, key:{id}, editedMessage}
+  const pm = m?.protocolMessage
+  if (pm && pm.editedMessage) return pm.key?.id || null
+  // v4.6.23 — bentuk BERSARANG: protocolMessage bisa berada di dalam
+  // ephemeralMessage/viewOnce. Tanpa ini, unwrap sudah membuka sampai isi
+  // suntingan lalu memperlakukannya sebagai teks biasa → suntingan lolos gerbang
+  // tapi tak pernah menimpa baris lama → bubble kedua muncul.
+  let cur = m
+  let guard = 0
+  while (cur && guard < 8) {
+    if (cur.protocolMessage && cur.protocolMessage.editedMessage) {
+      return cur.protocolMessage.key?.id || null
+    }
+    const next = cur.ephemeralMessage?.message
+      || cur.viewOnceMessage?.message
+      || cur.viewOnceMessageV2?.message
+      || cur.viewOnceMessageV2Extension?.message
+    if (!next) break
+    cur = next
+    guard++
+  }
+  return null
+}
+
 function isProtocolLikeMessage(msg) {
   const m = msg?.message
   if (!m) return false
+  // v4.6.23 — pesan DIEDIT datang sebagai protocolMessage{type:14, editedMessage}.
+  // Ia MEMBAWA teks pelanggan nyata, jadi harus dibuka dulu dan TIDAK boleh
+  // ditolak sebagai event protokol. Kalau tidak, edit pesan pelanggan hilang
+  // persis seperti kasus empty-body-non-media. Cek ini SEBELUM guard protocol.
+  if (isEditedMessageWrapper(m)) return false
   // Semua proto penanda WA — TIDAK pernah disimpan sbg row chat (v4.6.10):
   if (m.protocolMessage) return true            // ACK/EDT/historySyncNotification/revoke (message deleted)
   if (m.senderKeyDistributionMessage) return true // sender-key E2E handshake (grup)
   if (m.reactionMessage) return true            // v4.4.9 sudah menolak; tetap sbg gerbang pusat
-  if (m.pollUpdate) return true                 // vote update poll
+  // v4.6.23 — field protobuf Baileys bernama `pollUpdateMessage`; `pollUpdate`
+  // tidak pernah ada di proto sehingga cabang lama selalu false (vote poll bocor
+  // jadi bubble kosong / badge +1 palsu). Keduanya dipertahankan demi kompat.
+  if (m.pollUpdate || m.pollUpdateMessage) return true // vote update poll
+  // v4.6.23 — event protokol lain yang tidak membawa isi chat.
+  if (m.pinInChatMessage || m.keepInChatMessage) return true
   if (m.ephemeralMessage?.protocolMessage) return true // ephemeral wrapper penanda
   return false
 }
 
-function logGhostSkip(tid, slot, waId, waMessageId, reason) {
-  log(tid, slot, `[v4.6.10][ghost-guard] skip (reason=${reason}) chatJid=${waId} waMessageId=${waMessageId || '(kosong)'}`)
+// v4.6.23 — `ctx` opsional membawa bentuk pesan asli (tipe protobuf) & arah.
+// Tanpa ini, saat sebuah pesan di-skip kita kehilangan bukti BENTUK pesannya,
+// sehingga tidak mungkin diketahui apakah yang hilang itu pesan pelanggan nyata
+// atau event protokol (kejadian 2026-12-07: 21 pesan hilang, 0 bisa diidentifikasi
+// tipe aslinya karena log hanya mencatat ID). Hanya NAMA KEY yang dicatat — isi
+// pesan tidak pernah ditulis ke log.
+function logGhostSkip(tid, slot, waId, waMessageId, reason, ctx) {
+  let extra = ''
+  let shape = null
+  let fromMe = null
+  try {
+    if (ctx && ctx.message && typeof ctx.message === 'object') {
+      const keys = Object.keys(ctx.message).filter((k) => k !== 'messageContextInfo')
+      const deep = unwrapNestedMessage(ctx.message)
+      const deepKeys = deep && deep !== ctx.message ? Object.keys(deep).filter((k) => k !== 'messageContextInfo') : []
+      shape = { keys: keys.slice(0, 8), deepKeys: deepKeys.slice(0, 8) }
+      extra = ` shape=${keys.slice(0, 6).join('|') || '(kosong)'}`
+      if (deepKeys.length) extra += ` deep=${deepKeys.slice(0, 6).join('|')}`
+    }
+    if (ctx && ctx.key && typeof ctx.key.fromMe === 'boolean') {
+      fromMe = ctx.key.fromMe
+      extra += ` fromMe=${fromMe}`
+    }
+  } catch { /* logging tidak boleh menggagalkan jalur pesan */ }
+  log(tid, slot, `[v4.6.10][ghost-guard] skip (reason=${reason}) chatJid=${waId} waMessageId=${waMessageId || '(kosong)'}${extra}`)
   try {
     systemLog.logInfo(`GHOST-SKIP chat=${waId} tenant=${tid} reason=${reason}`, {
       module: 'chat',
       tenantId: tid,
-      meta: { waJid: waId, waMessageId: waMessageId || null, reason },
+      meta: { waJid: waId, waMessageId: waMessageId || null, reason, shape, fromMe },
     })
   } catch { /* best-effort */ }
 }
@@ -1122,12 +1762,381 @@ async function liftChatBadgeOnHiddenInbound(tid, waId, key, inboxSlot, reason) {
   }
 }
 
+/**
+ * v4.6.21 — Ambang jumlah kegagalan dekripsi sebelum dianggap sesi rusak.
+ * Satu-dua kegagalan bisa terjadi karena pesan benar-benar rusak di jaringan;
+ * tiga dalam satu sesi sudah cukup untuk menyimpulkan key tidak sinkron.
+ */
+const DECRYPT_FAILURE_ALERT_THRESHOLD = 3
+
+/**
+ * v4.6.21 — StubType.CIPHERTEXT dari protobuf WhatsApp (proto.WebMessageInfo).
+ * Dipakai Baileys menandai pesan yang gagal didekripsi. Nilainya stabil di
+ * protobuf WA; didefinisikan lokal agar tidak perlu meng-import protobuf penuh.
+ */
+const CIPHERTEXT_STUB_TYPE = 2
+
+/**
+ * v4.6.21 — Reason stub CIPHERTEXT untuk pesan yang datang tanpa enkripsi
+ * (iklan CTWA / placeholder multi-device). Sesi Signal SEHAT; Baileys hanya
+ * minta versi aslinya ke HP. Nilai diambil dari
+ * node_modules/@whiskeysockets/baileys/lib/Utils/decode-wa-message.js:28.
+ */
+const NO_MESSAGE_FOUND_ERROR_TEXT = 'Message absent from node'
+
+/**
+ * v4.6.27 — Pasang intip pada `console.error` untuk menangkap kegagalan dekripsi
+ * yang dilempar libsignal. Mengembalikan fungsi pemulih (idempoten).
+ *
+ * Kenapa console.error: libsignal/src/session_cipher.js:147 dan :151 memanggil
+ * `console.error` langsung. Ia tidak menerima logger, tidak memakai pino, dan
+ * tidak pernah melewati hook logMethod. Satu-satunya cara mengamatinya tanpa
+ * mem-patch node_modules adalah membungkus console.error selama socket hidup.
+ *
+ * Pembungkus ini HARUS transparan: semua argumen diteruskan apa adanya ke
+ * console.error asli, nilai balik dipertahankan, dan setiap error di dalam
+ * penangkap ditelan (telemetri tidak boleh menggagalkan jalur pesan).
+ *
+ * @param {object} st state socket
+ * @param {RegExp} pattern pola nama error yang dianggap kegagalan dekripsi
+ * @returns {Function} restore()
+ */
+function installDecryptFailureTrap(st, pattern) {
+  const original = console.error
+  // Penanda agar pembungkus ganda tidak pernah terjadi meski fungsi ini
+  // dipanggil dua kali karena bug lain di kemudian hari.
+  if (original.__alitaDecryptTrap) return () => {}
+
+  const wrapped = function (...args) {
+    try {
+      const text = args
+        .map((a) => {
+          if (typeof a === 'string') return a
+          if (a && typeof a === 'object' && a.message) return String(a.message)
+          return ''
+        })
+        .join(' ')
+      if (pattern.test(text)) {
+        const reason = text.replace(/\s+/g, ' ').trim().slice(0, 200)
+        onDecryptFailureDetected(st, reason)
+      }
+    } catch {
+      // abaikan: instrumentasi tidak boleh mengganggu dekripsi
+    }
+    return original.apply(console, args)
+  }
+  wrapped.__alitaDecryptTrap = true
+
+  console.error = wrapped
+  return () => {
+    // Hanya pulihkan bila yang terpasang masih pembungkus ini — kalau ada
+    // pembungkus lain di atasnya, jangan cabut milik orang lain.
+    if (console.error === wrapped) console.error = original
+  }
+}
+
+/**
+ * v4.6.21 — Hitung kegagalan dekripsi per (tenant, slot) sejak connect terakhir.
+ * Dipakai untuk meng-escalate ke systemLog setelah melewati ambang, supaya sesi
+ * kripto yang rusak tidak lagi lolos sebagai "Connected" tanpa jejak.
+ *
+ * @returns {number} jumlah kumulatif kegagalan pada sesi berjalan.
+ */
+function noteDecryptFailure(tenantId, slot, reason) {
+  const key = slotKey(tenantId, slot)
+  let rec = decryptFailureCounts.get(key)
+  if (!rec) {
+    rec = { count: 0, firstReason: reason, firstAt: Date.now() }
+    decryptFailureCounts.set(key, rec)
+  }
+  rec.count += 1
+  return rec.count
+}
+
+/**
+ * v4.6.22 — dipanggil dari logger Baileys setiap kali dekripsi gagal total.
+ * 
+ * Sengaja TIDAK memakai noteDecryptFailure() langsung: fungsi itu dipanggil dari
+ * jalur shouldPersistIncomingMessage yang bisa melewatkan kegagalan (lihat
+ * komentar di connectTenant). Di sini kita menaikkan penghitung yang sama supaya
+ * ambang DECRYPT_FAILURE_ALERT_THRESHOLD tetap satu angka, dan menyimpan jejak
+ * terakhir agar bisa dibaca admin.
+ */
+function onDecryptFailureDetected(st, reason) {
+  if (!st) return
+  const count = noteDecryptFailure(st.tenantId, st.slot, reason)
+  st.decryptFailureCount = count
+  st.decryptFailureLastReason = reason
+  st.decryptFailureLastAt = Date.now()
+  if (count === DECRYPT_FAILURE_ALERT_THRESHOLD) {
+    void systemLog.logError(
+      `WA sesi kripto kemungkinan RUSAK — ${count} pesan masuk gagal didekripsi di tenant ${st.tenantId} slot ${st.slot}. `
+        + `Gejala: status Connected tapi inbound mati. Perlu scan QR ulang. Penyebab terakhir: ${reason}`,
+      { module: 'wa', tenantId: st.tenantId, meta: { slot: st.slot, reason } }
+    )
+  }
+}
+
+// ═══ v4.6.26 — PENYEMBUH: JANGAN BUANG SESI SAAT DECRYPT GAGAL ═══════
+//
+// Temuan dari kode Baileys 7.0.0-rc14 (bukan dugaan):
+//
+// decode-wa-message.js:35 — error 'No session record' / 'Bad MAC' membuat
+// Baileys MENGHAPUS/mereset session record pengirim, lalu mengirim retry
+// receipt. Itu benar secara protokol, TAPI ada jebakan di sisi kita:
+//
+// auth-utils.js:17 — makeCacheableSignalKeyStore() membuat NodeCache BARU
+// (TTL 5 menit) untuk SETIAP socket. pool.js membuat socket baru pada tiap
+// reconnect. Jadi setiap ~50 menit:
+//
+//   reconnect -> cache kosong -> session/prekey dibaca ulang dari DISK
+//   -> disk tertinggal (write async) -> 'No session record'
+//   -> Baileys hapus session + minta retry ke HP
+//   -> HP kirim ulang dengan prekey yang SUDAH kita pakai/hapus
+//   -> 'Key used already' -> pesan dibuang -> status tetap Connected
+//
+// Setelah beberapa siklus, ratchet pengirim rusak permanen untuk device ini:
+// semua pesan berikutnya gagal, TANPA error yang sampai ke aplikasi.
+//
+// PENYEMBUH yang bisa dilakukan di sisi aplikasi (tanpa fork Baileys):
+//  1. Pertahankan SATU cache SignalKeyStore lintas reconnect (bukan baru tiap
+//     socket), sehingga session/ratchet hasil dekripsi tidak hilang saat socket
+//     diganti. Ini yang paling menentukan.
+//  2. Flush creds + keys secara sinkron SEBELUM socket lama dibuang.
+//  3. Backoff reconnect ack yang tumbuh (2s -> ... -> 60s) supaya siklus
+//     putus-nyambung tidak berjalan ~50 menit sekali tanpa henti.
+
+/**
+ * v4.6.26 — Cache SignalKeyStore YANG DIPERTAHANKAN lintas reconnect.
+ *
+ * Baileys membuat NodeCache baru (TTL 5 menit) untuk setiap socket di
+ * makeCacheableSignalKeyStore(). pool.js membuat socket baru tiap reconnect,
+ * jadi seluruh session/ratchet hasil dekripsi HILANG dari cache dan dibaca
+ * ulang dari disk — yang bisa tertinggal karena penulisan asinkron.
+ *
+ * Dengan satu cache per (tenant,slot) yang dipakai ulang, ratchet pengirim
+ * tetap hidup walau socket diganti. Ini menghilangkan 'No session record'
+ * palsu yang selama ini memicu penghapusan session + retry storm.
+ */
+const signalKeyCaches = new Map()
+
+function getSignalKeyCache(tenantId, slot) {
+  const key = slotKey(tenantId, slot)
+  let cache = signalKeyCaches.get(key)
+  if (!cache) {
+    // Struktur minimal yang dipakai makeCacheableSignalKeyStore:
+    // get/set/flushAll. NodeCache asli dipakai kalau tersedia.
+    let NodeCache = null
+    try {
+      NodeCache = require('@cacheable/node-cache').default || require('@cacheable/node-cache')
+    } catch {
+      NodeCache = null
+    }
+    if (NodeCache) {
+      cache = new NodeCache({ stdTTL: 30 * 60, useClones: false, deleteOnExpire: true })
+    } else {
+      // Fallback: Map sederhana (tanpa TTL) — tetap benar, hanya tanpa eviksi.
+      // get() SINKRON, sama seperti NodeCache: makeCacheableSignalKeyStore
+      // memanggil cache.get() tanpa await.
+      const map = new Map()
+      cache = {
+        get: (k) => map.get(k),
+        set: (k, v) => { map.set(k, v); return true },
+        flushAll: () => { map.clear() },
+      }
+    }
+    signalKeyCaches.set(key, cache)
+  }
+  return cache
+}
+
+/** Hapus cache signal (dipakai saat sesi benar-benar dibuang/logout). */
+function dropSignalKeyCache(tenantId, slot) {
+  const key = slotKey(tenantId, slot)
+  const cache = signalKeyCaches.get(key)
+  if (cache && typeof cache.flushAll === 'function') {
+    try { void cache.flushAll() } catch {}
+  }
+  signalKeyCaches.delete(key)
+}
+
+/** Reset penghitung saat connect berhasil (sesi baru = hitungan baru). */
+function resetDecryptFailures(tenantId, slot) {
+  decryptFailureCounts.delete(slotKey(tenantId, slot))
+}
+// ═══ v4.6.24 — DETEKSI "CONNECTED TAPI TULI" ═══════════════════════
+//
+// Latar (2026-12-09, tenant-10 Parahita slot-1): sesi melaporkan Connected,
+// outbound jalan, tapi inbound nol selama jam-jam kerja. Tidak ada error yang
+// terlihat karena Baileys membuang pesan gagal-dekripsi sebelum messages.upsert.
+// Akibatnya satu-satunya penanda yang tersisa adalah: TIDAK ADA pesan masuk.
+//
+// Fungsi di bawah mengubah "tidak ada pesan" menjadi sinyal positif:
+//   - setiap pesan masuk memperbarui lastInboundAt (noteInbound)
+//   - timer berkala memeriksa: Connected > DEAF_SUSPECT_MINUTES tanpa inbound
+//     => catat ke systemLog + tandai st.deafSuspect = true (badge UI jadi kuning)
+//
+// SENGAJA TIDAK menghapus sesi dan TIDAK memaksa QR (keputusan Kanaka
+// 2026-12-09: cukup notifikasi). Tim IT yang memutuskan tindakan lanjut.
+
+/** Catat satu pesan masuk nyata pada siklus berjalan. */
+function noteInbound(st) {
+  if (!st) return
+  st.lastInboundAt = Date.now()
+  st.inboundInCycle = (st.inboundInCycle || 0) + 1
+  if (st.deafSuspect) {
+    st.deafSuspect = false
+    st.deafAlerted = false
+    log(st.tenantId, st.slot, '[v4.6.24] inbound pulih — status tuli dicabut')
+    broadcastWaStatus(st)
+  }
+}
+
+// ═══ v4.6.27 — penghitung badai ack-status ═════════════════════════
+//
+// Menyimpan stempel waktu putus-terakhir per socket (bukan per tenant), lalu
+// menjawab: apakah jumlah putus ack-status dalam jendela 1 jam sudah melewati
+// ambang? Dipakai cabang `benignStatusAck` untuk memilih antara reconnect instan
+// (gangguan biasa) atau backoff biasa + alarm (server memutus siklus penuh).
+//
+// Sengaja TIDAK memakai array panjang: cukup simpan yang masih di dalam jendela.
+function noteBenignAck(st) {
+  if (!st) return 0
+  const now = Date.now()
+  if (!Array.isArray(st.benignAckAt)) st.benignAckAt = []
+  st.benignAckAt.push(now)
+  // buang yang sudah keluar jendela
+  const cutoff = now - BENIGN_ACK_STORM_WINDOW_MS
+  while (st.benignAckAt.length && st.benignAckAt[0] < cutoff) st.benignAckAt.shift()
+  return st.benignAckAt.length
+}
+
+/** Jadwalkan pemeriksaan tuli berkala selama socket hidup. */
+function scheduleDeafCheck(st) {
+  if (!st) return
+  if (st.deafTimer) {
+    clearInterval(st.deafTimer)
+    st.deafTimer = null
+  }
+  st.deafTimer = setInterval(() => {
+    try {
+      runDeafCheck(st)
+    } catch (e) {
+      logErr(st.tenantId, st.slot, '[v4.6.24] deaf check error:', e.message)
+    }
+  }, DEAF_CHECK_INTERVAL_MS)
+  // jangan menahan proses tetap hidup hanya karena timer ini
+  if (st.deafTimer && typeof st.deafTimer.unref === 'function') st.deafTimer.unref()
+}
+
+function stopDeafCheck(st) {
+  if (st && st.deafTimer) {
+    clearInterval(st.deafTimer)
+    st.deafTimer = null
+  }
+  // v4.6.27 — lepas intip console.error milik socket ini. Tanpa ini pembungkus
+  // akan menumpuk setiap reconnect (73x dalam 3 hari) dan tiap lapisan
+  // menghitung kegagalan yang sama, sehingga counter membengkak palsu.
+  if (st && Array.isArray(st.__restoreConsoleError)) {
+    for (const restore of st.__restoreConsoleError) {
+      try {
+        restore()
+      } catch {
+        // tidak fatal
+      }
+    }
+    st.__restoreConsoleError = []
+  }
+}
+
+/** Inti pemeriksaan: apakah sesi Connected terlalu lama tanpa pesan masuk? */
+function runDeafCheck(st) {
+  if (!st || st.connectionState !== 'open') return
+  const now = Date.now()
+  const since = st.lastInboundAt || st.connectedAt || st.lastInboundCycleAt
+  if (!since) return
+  const silentMin = Math.floor((now - since) / 60000)
+  if (silentMin < DEAF_SUSPECT_MINUTES) return
+  if (st.deafAlerted) return
+
+  st.deafAlerted = true
+  st.deafSuspect = true
+  const label = st.phoneNumber ? `+${st.phoneNumber}` : 'nomor tak dikenal'
+  const msg = `WA SUSPEK TULI — tenant ${st.tenantId} slot ${st.slot} (${label}) sudah Connected `
+    + `${silentMin} menit tanpa satu pun pesan masuk. Status tampak hijau tapi inbound kemungkinan mati. `
+    + 'Sesi TIDAK dihapus otomatis. Tindakan: cek device tertaut, lalu logout + scan QR ulang.'
+  logErr(st.tenantId, st.slot, `[v4.6.24] ${msg}`)
+  void systemLog.logError(msg, {
+    module: 'wa',
+    tenantId: st.tenantId,
+    meta: {
+      slot: st.slot,
+      silentMinutes: silentMin,
+      lastInboundAt: st.lastInboundAt ? new Date(st.lastInboundAt).toISOString() : null,
+      connectedAt: st.connectedAt ? new Date(st.connectedAt).toISOString() : null,
+      suspectDeaf: true,
+    },
+  })
+  broadcastWaStatus(st, { suspectDeaf: true, silentMinutes: silentMin })
+}
+
 async function shouldPersistIncomingMessage(tenantId, msg, inboxSlot, opts = {}) {
   const tid = Number(tenantId)
   const key = msg?.key
   const waId = key?.remoteJid
   if (!Number.isFinite(tid) || tid <= 0 || !waId) return msg || null
   const historySync = !!opts?.historySync
+
+  // ═══ v4.6.21 — deteksi sesi kripto rusak dari pesan masuk ═══
+  //
+  // Saat dekripsi gagal, Baileys TIDAK membuang pesannya: ia menandai
+  //     messageStubType = CIPHERTEXT
+  //     messageStubParameters = [<pesan error>]
+  // (lihat node_modules/@whiskeysockets/baileys/lib/Utils/decode-wa-message.js)
+  // Lalu pesan itu tetap sampai ke messages.upsert dan — sampai sekarang —
+  // diam-diam dibuang oleh gerbang body-kosong di bawah, karena stub tidak
+  // punya teks maupun media.
+  //
+  // Akibatnya: pelanggan kirim pesan, aplikasi tidak pernah tahu, admin melihat
+  // "Connected" hijau. Itu persis kejadian 2026-12-01 (tenant-10 slot-1).
+  //
+  // Stub CIPHERTEXT pada dasarnya adalah BUKTI bahwa ada pesan nyata masuk yang
+  // tidak bisa kita baca. Kita tidak bisa menampilkannya (isinya tidak ada),
+  // tetapi kita WAJIB mencatatnya supaya sesi rusak tidak lagi tak terlihat.
+  const isCiphertextStub = msg?.messageStubType === CIPHERTEXT_STUB_TYPE
+  if (isCiphertextStub) {
+    const reason = (msg.messageStubParameters && msg.messageStubParameters[0]) || 'unknown'
+    // ═══ v4.6.21 — tidak semua CIPHERTEXT berarti sesi rusak ═══
+    //
+    // Baileys memakai stub CIPHERTEXT untuk dua hal yang sangat berbeda:
+    //
+    //  a) Dekripsi GAGAL — 'Bad MAC', 'No matching sessions found for message',
+    //     'No session record', 'Key used already or never filled'.
+    //     Ini benar-benar tanda sesi Signal tidak sinkron.
+    //
+    //  b) Pesan datang TANPA enkripsi, lalu Baileys minta versi aslinya ke HP
+    //     lewat placeholder resend (decode-wa-message.js:304,
+    //     messages-recv.js:1304). Reason-nya 'Message absent from node' — khas
+    //     pesan iklan CTWA dan placeholder multi-device. Sesi SEHAT.
+    //
+    // Menghitung (b) sebagai kerusakan akan memicu alarm palsu hanya karena
+    // masuk 3 pesan iklan. Jadi hanya (a) yang dihitung.
+    if (reason === NO_MESSAGE_FOUND_ERROR_TEXT) {
+      log(tid, inboxSlot, `[v4.6.21] placeholder resend dari ${waId} (sesi sehat, bukan kerusakan) — dilewati`)
+      return null
+    }
+
+    const count = noteDecryptFailure(tenantId, inboxSlot, reason)
+    logErr(tid, inboxSlot, `[v4.6.21] pesan masuk GAGAL didekripsi (stub CIPHERTEXT) dari ${waId}: ${reason} — total ${count} sejak connect`)
+    if (count === DECRYPT_FAILURE_ALERT_THRESHOLD) {
+      void systemLog.logError(
+        `WA sesi kripto kemungkinan RUSAK — ${count} pesan masuk gagal didekripsi di tenant ${tid} slot ${inboxSlot}. `
+          + `Inbound akan tampak mati walau status Connected. Perlu scan QR ulang (logout sesi).`,
+        { module: 'wa', tenantId: tid, meta: { slot: inboxSlot, firstReason: reason } }
+      )
+    }
+    return null
+  }
   // v4.6.16 — kaca mata utk wrapper: cek protocol/empty pada KONTEN ter-unpack
   // (ephemeral/viewOnce sering membungkus protocol event maupun teks/mEDIA nyata)
   const deepMsg = unwrapNestedMessage(msg.message)
@@ -1137,16 +2146,68 @@ async function shouldPersistIncomingMessage(tenantId, msg, inboxSlot, opts = {})
   // senderKeyDistribution/reaction/pollUpdate/ephemeral-wrapper). REVOKE sengaja
   // ikut di-skip di v4.6.10: fitur delete pesan belum pernah ditangani pool (row
   // revoke kalau terlanjur lolos malah JADI bubble [No content] — root bug ini).
+  // ═══ v4.6.23 — PESAN DIEDIT: timpa baris lama, JANGAN buat bubble baru ═══
+  // WA mengirim suntingan sebagai protocolMessage{type:14, key:{id:ASLI}, editedMessage}.
+  // Gerbang protokol di bawah akan membuangnya (sebelumnya: suntingan hilang total).
+  // Tapi meloloskannya begitu saja juga salah: key.id = ID stanza suntingan,
+  // sehingga baris lama tak ditemukan dan muncul bubble kedua. Jadi tangani
+  // eksplisit di sini: cari baris ber-waMessageId = protocolMessage.key.id,
+  // perbarui kontennya, lalu berhenti. Bila baris lama tak ada (di luar jendela
+  // simpan / belum pernah masuk), JANGAN buat baris baru — cukup catat.
+  const editedTargetId = extractEditedTargetId(msg.message)
+  const editedBody = editedTargetId ? unwrapNestedMessage(msg.message) : null
+  if (editedTargetId && editedBody) {
+    const newText = extractText({ message: editedBody })
+    const newMedia = detectMediaType({ message: editedBody })
+    if (!newText && !newMedia) {
+      logGhostSkip(tid, inboxSlot, waId, key?.id || null, 'edit-empty', msg)
+      return null
+    }
+    try {
+      const { encryptText } = require('../services/textCrypto')
+      const target = await prisma.message.findFirst({
+        where: { tenantId: tid, waMessageId: editedTargetId },
+        select: { id: true, content: true },
+      })
+      if (target) {
+        const data = {}
+        if (newText) data.content = encryptText(newText)
+        if (Object.keys(data).length) {
+          await prisma.message.update({ where: { id: target.id }, data })
+          log(tid, inboxSlot, `[v4.6.23] pesan diedit — baris ${target.id} diperbarui (waId=${editedTargetId})`)
+          // CS yang sedang membuka chat harus melihat suntingan tanpa refresh.
+          try {
+            broadcast.emitToTenant(tid, 'message_updated', {
+              messageId: target.id,
+              chatId: meta?.chatId || null,
+              content: newText || null,
+            })
+          } catch (_) { /* broadcast gagal tidak boleh menggagalkan ingest */ }
+        } else if (newMedia) {
+          // Suntingan media-saja: isi media tidak bisa diganti in-place (file sudah
+          // tersimpan terenkripsi). Catat eksplisit supaya tidak "diam-diam diabaikan".
+          log(tid, inboxSlot, `[v4.6.23] suntingan media-saja pada baris ${target.id} tidak didukung penuh — diabaikan`)
+        }
+      } else {
+        log(tid, inboxSlot, `[v4.6.23] pesan diedit untuk waId=${editedTargetId} tak ditemukan — tidak membuat bubble baru`)
+      }
+    } catch (e) {
+      logErr(tid, inboxSlot, '[v4.6.23] update pesan diedit gagal (non-fatal):', e.message)
+    }
+    return null
+  }
+
   if (isProtocolLikeMessage(msg) || deepProtocol) {
     logGhostSkip(tid, inboxSlot, waId, key?.id || null,
-      `protocol(${(msg.message && Object.keys(msg.message).find((k) => k !== 'messageContextInfo')) || (deepMsg && Object.keys(deepMsg).find((k) => k !== 'messageContextInfo')) || 'unknown'})`)
+      `protocol(${(msg.message && Object.keys(msg.message).find((k) => k !== 'messageContextInfo')) || (deepMsg && Object.keys(deepMsg).find((k) => k !== 'messageContextInfo')) || 'unknown'})`,
+      msg)
     return null
   }
 
   // S1a-1 — payload tanpa objek pesan (self-echo ACK upload kadang datang dengan
   // message={} / tidak ada): bukan chat nyata.
   if (!msg.message || typeof msg.message !== 'object') {
-    logGhostSkip(tid, inboxSlot, waId, key?.id || null, 'no-message-object')
+    logGhostSkip(tid, inboxSlot, waId, key?.id || null, 'no-message-object', msg)
     if (!deepProtocol && !opts?.historySync) await liftChatBadgeOnHiddenInbound(tid, waId, key, inboxSlot, 'no-message-object')
     return null
   }
@@ -1157,7 +2218,10 @@ async function shouldPersistIncomingMessage(tenantId, msg, inboxSlot, opts = {})
   const bodyText = extractText(msg)
   const bodyMedia = detectMediaType(msg)
   if (!bodyText && !bodyMedia) {
-    logGhostSkip(tid, inboxSlot, waId, key?.id || null, historySync ? 'empty-body-sync' : 'empty-body-non-media')
+    // v4.6.23 — ctx dikirim supaya bentuk pesan (nama key protobuf) tercatat.
+    // Tanpa ini, kejadian berikutnya tetap tak bisa diaudit: kita tahu pesan
+    // hilang, tapi tidak tahu tipe aslinya.
+    logGhostSkip(tid, inboxSlot, waId, key?.id || null, historySync ? 'empty-body-sync' : 'empty-body-non-media', msg)
     if (!deepProtocol && !opts?.historySync) await liftChatBadgeOnHiddenInbound(tid, waId, key, inboxSlot, 'empty-body')
     return null
   }
@@ -1672,7 +2736,14 @@ async function processIncomingMessage(tenantId, msg, meta = {}) {
   let mediaSize = null
   let effectiveText = text
   if (mediaType) {
-    const mediaMsg = (unwrapNestedMessage(msg.message) || {})[`${mediaType}Message`] || msg.message[`${mediaType}Message`]
+    // v4.6.23 — video note (ptv) tidak bisa ditemukan lewat template
+    // `${mediaType}Message` karena key-nya `ptvMessage`, bukan `videoMessage`.
+    // Tanpa alias ini mime jatuh ke octet-stream, ekstensi jadi .bin, dan
+    // caption video note hilang.
+    const deepForMedia = unwrapNestedMessage(msg.message) || {}
+    const mediaMsg = (mediaType === 'video' && (deepForMedia.ptvMessage || msg.message.ptvMessage))
+      || deepForMedia[`${mediaType}Message`]
+      || msg.message[`${mediaType}Message`]
     mediaMime = mediaMsg?.mimetype || MIME_DEFAULT
     if (mediaMsg?.caption) effectiveText = mediaMsg.caption
     else if (mediaType === 'document' && mediaMsg?.fileName) effectiveText = mediaMsg.fileName
@@ -2220,6 +3291,7 @@ module.exports = {
   // v4.6.16 — buka utk unit-test (read-only util; tidak menyentuh socket session)
   unwrapNestedMessage,
   extractText,
+  extractEditedTargetId,
   detectMediaType,
   isProtocolLikeMessage,
   connectAllTenants,

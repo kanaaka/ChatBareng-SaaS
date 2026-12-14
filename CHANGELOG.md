@@ -1,3 +1,276 @@
+# v4.6.23 — pesan pelanggan yang hilang karena tipe belum dipetakan + link preview — 2026-12-08
+
+**Latar.** Setelah v4.6.22 dipasang dan koneksi stabil, masih ada laporan berbeda:
+CS melihat **badge pesan naik**, tetapi **isi pesannya tidak pernah muncul** di thread.
+Ini bukan soal koneksi — koneksinya sehat. Ini soal pesan yang diterima sistem lalu
+**dibuang tanpa tersimpan**.
+
+**Temuan 1 — 21 pesan hilang dalam satu hari, 0 tersimpan.**
+
+Audit log produksi 2026-12-07 terhadap alasan `ghost-guard skip`:
+
+| alasan | jumlah |
+| --- | --- |
+| `empty-body-non-media` | **21** |
+| `dup-in` | 18 |
+
+Dari 21 pesan itu, **14 berasal dari chat pribadi pelanggan** (`@lid`), 7 dari grup.
+Pemeriksaan langsung ke tabel `Message` di DB produksi: **0 dari 21 ada di database.**
+Semuanya hilang, hanya menyisakan badge `+1`.
+
+**Temuan 2 — pola di lapangan mengonfirmasi album foto.**
+
+Chat `Rosa Nada Aulia` (tenant-8, chat 16944), 2026-12-07:
+
+```
+10:31:59  image  tersimpan (id 78155)
+10:32:01  SKIP   ← 2 detik kemudian, hilang
+11:33:07  image  tersimpan (id 78208)
+11:33:11  SKIP   ← hilang
+13:09:53  image  tersimpan (id 78310)
+13:09:58  SKIP   ← hilang
+13:14:14  image  tersimpan (id 78322)
+13:14:16  SKIP   ← hilang
+```
+
+Empat kejadian, pola identik: foto masuk tersimpan, pesan kedua beberapa detik
+kemudian hilang. Ini perilaku **album WhatsApp** — anak pesan album membawa payload
+nyata, tetapi induknya hanya header, dan anaknya tidak dikenali oleh pengurai kita.
+
+**Temuan 3 — akar masalah di kode, bukan di WhatsApp.**
+
+`unwrapNestedMessage()` hanya membuka wrapper `ephemeralMessage`, `viewOnceMessage`,
+`viewOnceMessageV2`, dan `viewOnceMessageV2Extension`. Wrapper lain yang membawa isi
+pelanggan nyata tidak dibuka, sehingga `extractText()`/`detectMediaType()` melihat
+objek kosong dan gate ingest menyimpulkan "bukan pesan nyata".
+
+Yang belum ditangani sebelum rilis ini:
+
+- `associatedChildMessage` — anak pesan album (pola persis insiden di atas)
+- `ptvMessage` — video note / video bulat instan
+- `editedMessage` — pesan yang diedit pelanggan
+- `listResponseMessage` — pelanggan memilih dari daftar
+- `interactiveResponseMessage.body.text` — respons tombol tanpa `paramsJson`
+- `orderMessage`, `productMessage`, `eventMessage`, `groupInviteMessage`
+- `pollUpdateMessage` — **bug nama field**: kode memeriksa `m.pollUpdate`, sedangkan
+  proto Baileys menamainya `pollUpdateMessage`, sehingga cabang itu selalu `false`
+  dan vote poll bocor menjadi bubble kosong / badge palsu
+- `pinInChatMessage`, `keepInChatMessage` — event protokol tanpa isi chat
+
+**Temuan 4 — bukti hilangnya jejak.**
+
+`logGhostSkip()` hanya mencatat `chatJid` dan `waMessageId`. Nama key protobuf pesan
+yang di-skip **tidak pernah dicatat**, sehingga ketika 21 pesan hilang kita tidak bisa
+menentukan apakah yang hilang itu pesan pelanggan atau event protokol. Audit berikutnya
+tidak mungkin dilakukan tanpa mengubah kode.
+
+**Temuan 5 — `link-preview-js` tidak pernah terpasang.**
+
+`@whiskeysockets/baileys@7.0.0-rc14` mendeklarasikan `link-preview-js@^3.0.0` sebagai
+**optional peerDependency**. Artefaknya: npm tidak memasangnya otomatis, sementara
+`baileys/lib/Utils/link-preview.js:24` melakukan `await import('link-preview-js')` saat
+membuat preview tautan. Akibatnya 13x `ERR_MODULE_NOT_FOUND` dalam sehari.
+
+Dampaknya **kosmetik, bukan fatal**: seluruh 13 pesan hari itu tetap terkirim
+(status akhir `read`/`delivered`/`sent` di DB), hanya tanpa kartu preview.
+
+---
+
+## Perubahan
+
+### `src/wa/pool.js`
+
+1. **`unwrapNestedMessage()`** — membuka `editedMessage`, `documentWithCaptionMessage`,
+   `groupMentionedMessage`, `associatedChildMessage`, dan `protocolMessage.editedMessage`.
+2. **`detectMediaType()`** — menambahkan `ptvMessage` → `'video'`.
+3. **`extractText()`** — menambahkan `listResponseMessage`, `interactiveResponseMessage.body.text`,
+   `orderMessage`, `productMessage`, `eventMessage`, `groupInviteMessage`.
+   Cabang `editedMessage` sengaja **tidak** ditaruh di sini karena wrapper-nya sudah dibuka
+   lebih dulu; menaruhnya di level ini justru menimpa isi nyata (regresi yang tertangkap
+   unit test v4.6.16, diperbaiki sebelum rilis).
+4. **`isProtocolLikeMessage()`** — `pollUpdateMessage` dikenali (bug nama field),
+   `pinInChatMessage`/`keepInChatMessage` ditambahkan, dan `isEditedMessageWrapper()`
+   memastikan pesan diedit **tidak** ditolak sebagai event protokol.
+5. **`logGhostSkip()`** — menerima `ctx` opsional dan mencatat `shape` (nama key protobuf,
+   dibatasi 8 key), `deep` (key setelah unwrap), dan `fromMe`. **Hanya nama key** yang
+   dicatat; tidak pernah isi pesan. Tanpa ini, kejadian berikutnya tetap tidak bisa diaudit.
+6. **Label log ack status** — sebelumnya selalu mencetak `(status/media)` apa pun isinya.
+   Kini mencetak `type` asli dari node. Label lama pernah menyesatkan analisa produksi
+   (2026-12-07 16:08:36 tenant-8: node mentah `type=text`, log berbunyi `status/media`).
+
+### `package.json`
+
+7. Menambahkan `"link-preview-js": "^3.0.0"` agar preview tautan berfungsi kembali.
+
+### `scripts/e2e-v4623-empty-body.cjs` (baru)
+
+33 kasus uji: album, video note, pesan diedit, respons list, interactive, order, produk,
+event, undangan grup, poll update, nesting 5 lapis, siklus wrapper, target ID suntingan,
+ditambah regresi bahwa pesan normal dan event protokol berperilaku **sama seperti sebelumnya**.
+
+## Temuan audit internal (3 reviewer independen)
+
+PR ini di-review tiga model berbeda sebelum diajukan. Dua temuan nyata diperbaiki:
+
+1. **[HIGH] Suntingan pesan muncul sebagai bubble kedua.** Dengan `editedMessage` dibuka,
+   suntingan pelanggan lolos gate protokol — tetapi dedupe memakai `msg.key.id` (ID stanza
+   suntingan), bukan `protocolMessage.key.id` (ID pesan asli). Akibatnya baris lama tidak
+   ditemukan dan lahir bubble baru: satu pesan pelanggan tampil dua kali.
+   **Perbaikan:** `extractEditedTargetId()` + penanganan eksplisit sebelum gerbang protokol —
+   cari baris ber-`waMessageId` = ID asli, `update` kontennya, dan **tidak pernah** `create`.
+   Bila baris lama tak ada, hanya dicatat ke log.
+
+2. **[MEDIUM] Batas unwrap terlalu kecil.** `guard < 4` sementara ada 8 jenis wrapper;
+   nesting 5 lapis menyisakan `associatedChildMessage` sehingga pesan tetap bisa di-skip.
+   **Perbaikan:** batas dinaikkan ke 8, ditambah uji nesting 5 lapis dan uji siklus
+   (memastikan tidak pernah loop).
+
+Satu temuan **tidak terbukti** dan tidak ditindaklanjuti: klaim bahwa `package-lock.json`
+belum memuat `link-preview-js` sehingga `npm ci` gagal. Diverifikasi ulang dengan
+`npm ci --dry-run` di direktori bersih berisi hanya `package.json` + `package-lock.json`:
+**574 paket terpasang, tanpa error**. Lockfile sudah sinkron sejak awal.
+
+Dua assertion uji yang semula terlalu longgar (bisa lolos untuk nilai apa pun) juga
+diketatkan agar benar-benar membuktikan perilaku yang dimaksud.
+
+Reviewer ketiga (GLM) memberi **GO-WITH-NOTES** dan menemukan tiga hal lagi yang diperbaiki:
+
+3. **[MEDIUM] Video note tersimpan dengan mime salah.** Lookup media memakai template
+   `` `${mediaType}Message` `` = `videoMessage`, sedangkan key video note adalah
+   `ptvMessage`. Akibatnya `mediaMsg` undefined → mime jatuh ke `application/octet-stream`,
+   ekstensi `.bin`, dan caption hilang. → ditambah alias `ptvMessage`.
+
+4. **[MEDIUM] Suntingan tidak ter-broadcast.** Jalur edit hanya menulis ke DB tanpa
+   `emitToTenant`, jadi CS yang sedang membuka chat tidak melihat perubahan sampai refresh.
+   → broadcast `message_updated` setelah update.
+
+5. **[MEDIUM] Suntingan BERSARANG lolos gate tanpa ditangani.** Bila `protocolMessage` berada
+   di dalam `ephemeralMessage`/`viewOnce`, `unwrap` sudah membuka sampai isinya sehingga
+   dianggap teks biasa: pesan lolos gerbang protokol tetapi tak pernah menimpa baris lama →
+   persis jalur bubble hantu. → `extractEditedTargetId()` sekarang menelusuri wrapper.
+
+6. **[LOW] `isEditedMessageWrapper` tidak memvalidasi `type`.** → guard eksplisit
+   `type === 14` (MESSAGE_EDIT).
+7. **[LOW] Suntingan media-saja diabaikan diam-diam.** → dicatat eksplisit di log bahwa
+   penggantian media in-place tidak didukung.
+
+Ditambah `scripts/unit-v4623-edit-path.cjs` — menguji jalur suntingan dengan stub Prisma,
+termasuk bentuk bersarang dan memastikan REVOKE tetap ditolak.
+
+## Verifikasi
+
+- `node --check src/wa/pool.js` — OK
+- `scripts/e2e-v4623-empty-body.cjs` — **33 PASS / 0 FAIL**
+- `scripts/unit-v4623-edit-path.cjs` — **10 PASS / 0 FAIL**
+- `scripts/unit-v4616-unwrap-extract.cjs` (regresi v4.6.16) — **18/18 PASS**
+
+## Catatan deploy
+
+- `link-preview-js` adalah dependency baru. Jalankan `npm install` di server
+  (disarankan `--ignore-scripts` bila tidak ingin memicu build frontend dari hook `postinstall`),
+  lalu restart service.
+- `version.json` sudah `v4.6.23` di branch ini.
+
+---
+
+# v4.6.22 — stream:error `ack class=status` bukan gangguan sesi + detektor dekripsi disambungkan — 2026-12-07
+
+**Latar.** Tenant Parahita melaporkan nomor Slot-1 "kadang tidak sinkron": status di
+aplikasi **Connected**, di HP **Active**, tapi pesan baru tidak masuk sama sekali
+(walau pagi hari masih ada yang masuk). Pemeriksaan log produksi menemukan penyebab
+yang bisa diukur, bukan dugaan.
+
+**Temuan 1 — koneksi diputus server 81x/24 jam, merata sepanjang hari.**
+
+```
+{"tag":"stream:error","attrs":{},"content":[{"tag":"ack","attrs":{
+   "class":"status","type":"media","id":"AC32A9..."}}]}
+```
+
+Tag `ack` tidak ada di `CODE_MAP` dan node tidak membawa `attrs.code`, sehingga
+`generics.js:292` (`statusCode = +(node.attrs.code || CODE_MAP[reason] || badSession)`)
+menjatuhkannya ke **500 (badSession)** — angka yang sama dengan sesi kripto rusak.
+Padahal artinya berbeda: server menolak **satu operasi status/story**, bukan sesinya.
+Kode kita lalu bereaksi dengan reconnect; selama socket ditutup, pesan pelanggan yang
+datang tidak pernah diterima. Itu sebabnya pesan "kadang masuk, kadang tidak".
+
+*Perbaikan:* `isBenignStatusAckNode()` mengenali node ini secara eksplisit. Bila cocok:
+sesi **tidak** dihapus, tidak ada alarm badSession, `reconnectAttempts` **tidak**
+dinaikkan (supaya gangguan sesekali tidak menyeret tenant ke status `failed` lalu
+berhenti permanen), dan reconnect dilakukan cepat (2 detik) alih-alih backoff
+5–60 detik. Ack dengan class lain atau tanpa class tetap diperlakukan sebagai
+kegagalan nyata.
+
+**Temuan 2 — detektor sesi rusak v4.6.21 tidak pernah menyala.**
+
+Di 3 hari log produksi: 12 `MessageCounterError`, tetapi `Bad MAC` = 0,
+`CIPHERTEXT` = 0, dan `pesan masuk GAGAL didekripsi` = 0. Penyebabnya: `noteDecryptFailure()`
+hanya dipanggil dari `shouldPersistIncomingMessage()` saat pesan berbentuk stub
+CIPHERTEXT — sementara di `messages-recv.js` pesan yang gagal didekripsi lebih dulu
+dikirim retry request, dan bila retry tidak berhasil jalur itu berakhir di NACK tanpa
+pernah memancarkan `upsertMessage`. Alarmnya sudah benar, kabelnya tidak tersambung.
+
+*Perbaikan:* kegagalan juga ditangkap di logger Baileys (`hooks.logMethod`), satu-satunya
+titik yang pasti dilewati apa pun jalur akhirnya. Ambang alarm tetap satu angka
+(`DECRYPT_FAILURE_ALERT_THRESHOLD`), dan hook dibungkus `try/catch` agar logging tidak
+pernah menggagalkan jalur pesan.
+
+**Bukti pengujian.** 22/22 assertion PASS untuk kedua perubahan (10 kasus klasifikasi
+node termasuk `ack` tanpa class dan `attrs: null`; 6 pemeriksaan cabang reconnect;
+6 pemeriksaan sambungan detektor), ditambah uji nyata dengan pino asli: hook menyala
+tepat 1x pada pesan `Failed to decrypt message with any known session` dan tetap diam
+pada `stream errored out` maupun `statusCode: 428`.
+
+**Catatan operasional.** Perbaikan ini menghentikan penyebab putusnya, tetapi **tidak
+memulihkan** sesi Signal yang sudah bertabrakan key. Nomor yang sudah telanjur rusak
+tetap perlu logout + scan QR ulang. Urutan yang disarankan: deploy dulu, baru scan QR,
+supaya sesi baru tidak langsung rusak lagi.
+
+---
+
+# v4.6.19b — Perbaikan hasil audit: tag HTML bocor, guard tenant-lock, klaim keamanan — 2026-11-27
+
+**Latar:** v4.6.19 sudah merge ke `main`, tapi hasil QA produksi menunjukkan halaman
+`/privacy` dan `/data-deletion` **kosong** (build lama masih tersaji — bukan bug kode).
+Rilis ini memperbaiki temuan audit yang ditemukan saat verifikasi ulang, sebelum
+App Review Meta diajukan.
+
+**Temuan yang diperbaiki (audit independen 2 model: Gemini 4 Argon + Claude Haiku 5.5):**
+
+1. **HIGH — tag HTML bocor sebagai teks.** `paragraphs` dirender dengan `{{ p }}`
+   (interpolasi teks) padahal isinya mengandung `<strong>` penekanan, sehingga
+   reviewer Meta melihat literal `<strong>not</strong>` di halaman. Diperbaiki:
+   paragraf dirender dengan `v-html` (setara `bullets` yang sudah begitu). Seluruh
+   isi adalah string statis milik kami sendiri, NOL input pengguna/API/URL — tidak
+   ada permukaan XSS. Ditambahkan komentar penjaga agar tidak pernah diisi dari API.
+
+2. **MED — guard tenant-lock memblokir halaman publik.** `router.js` meng-redirect
+   tenant yang masa aktifnya habis ke `/login`, termasuk dari `/privacy`. Diperbaiki:
+   `publicPaths` dan `allowedWhileLocked` kini mencakup `/privacy`, `/data-deletion`,
+   `/guidebook`.
+
+3. **MED — klaim keamanan tidak akurat.** "stored encrypted at rest" dan
+   "access is logged" tidak terbukti di kode. Diganti dengan klaim yang terverifikasi
+   langsung dari sumber: teks pesan AES-256-GCM, aplikasi menolak start bila
+   `MSG_ENCRYPTION_KEY` tidak ada, media percakapan terenkripsi di disk.
+
+4. **LOW — judul halaman tidak ikut bahasa.** `document.title` hanya diset sekali di
+   `onMounted`. Diganti `watchEffect` yang juga menyetel `document.documentElement.lang`,
+   plus `onBeforeUnmount` untuk memulihkan nilai awal.
+
+**Catatan tindak lanjut keamanan BACKEND (di luar cakupan rilis frontend ini,
+dilaporkan terpisah ke tim engineering):**
+- `src/config.js:30` — `MEDIA_ENCRYPTION_KEY` default 64 angka nol, tanpa validasi
+  startup; `launcher/launcher-saas.js:169` menyetel default sama.
+- `src/routes/superadmin.js:1208` — logo tenant ditulis plaintext
+  (`fs.writeFileSync`), ikut masuk arsip backup.
+Kedua hal ini TIDAK diklaim di halaman publik — teks sudah dipersempit ke media
+percakapan dan ke muatan basis data agar tidak menyesatkan reviewer.
+
+**QA:** build bersih 2,6 dtk. 22/22 assertion PASS pada dua halaman (tanpa login, tanpa
+redirect, konten penuh, tag ter-render, judul & `lang` ikut toggle EN/ID, entitas
+PT Cita Mulia + kontak konsisten).
+
 # v4.6.19 — Halaman Publik Privacy Policy & Data Deletion (syarat Meta App Review) — 2026-11-27
 
 **Latar:** kanal Instagram DM untuk ChatBareng sudah siap di sisi API (permission
@@ -57,6 +330,53 @@ halaman legal. Reviewer Meta akan melihat form login, bukan kebijakan privasi.
   larangan pemrosesan data messaging untuk profil/iklan dan larangan penggunaan Instagram
   Messaging untuk percakapan pasien–tenaga kesehatan. Kebijakan internal CS perlu memastikan
   permintaan hasil medis dialihkan keluar kanal Instagram.
+
+# v4.6.18 — Quote Reply Meluber di Mobile (scroll horizontal) — 2026-11-23
+
+**Latar:** Kanaka melaporkan di tampilan mobile, saat me-reply dengan quoted message
+yang panjang, chip quote keluar dari bubble sehingga muncul scroll horizontal di
+area chat. Dari UI jelas terlihat jelek.
+
+**Diagnosa (terukur, bukan dugaan):** chip quote dipatok `max-w-[280px]`, sedangkan
+bubble maksimal 70% lebar layar. Di layar 360px bubble hanya ~229,6px — chip 280px
+tumpah **66,4px** keluar bubble, dan `scrollWidth` container pesan jadi **410px**
+(viewport 360px) → scroll horizontal muncul. Di 390px sama: 419px vs 390px.
+Di desktop tidak terlihat karena bubble sudah lebar.
+
+**Catatan proses:** percobaan reproduksi pertama memakai harness HTML tiruan yang
+SALAH (flex column yang otomatis meng-clamp anak), sehingga bug tidak tereproduksi
+dan sempat disimpulkan "bukan `max-w-[280px]`". Setelah harness diganti —
+komponen `ChatDetail.vue` ASLI di-mount di Vite dengan data quoted panjang — bug
+tereplikasi persis dan penyebab terkonfirmasi.
+
+1. **Chip quote di dalam bubble** (`frontend/src/views/ChatDetail.vue`):
+   - `max-w-[280px]` → `w-full min-w-0` — chip mengikuti lebar bubble, tidak memaksa piksel.
+   - Ikon tipe quote diberi `shrink-0` agar tidak terhimpit.
+   - Wadah teks diberi `flex-1 overflow-hidden` supaya `truncate` benar-benar bekerja
+     (rantai `min-w-0` lengkap dari chip → teks → baris).
+   - Klik chip tetap membawa `dbMessageId` → scroll-to-original + highlight (tak berubah).
+
+2. **Container pesan diberi `overflow-x-hidden`** (`messagesContainer`):
+   - Pagar pengaman: elemen apa pun yang meluber tidak lagi bisa memaksa
+     scroll horizontal di seluruh area percakapan.
+   - `overflow-y-auto` dan `overscroll-contain` tetap seperti semula.
+
+3. **Media mengikuti lebar bubble** (gambar / video / audio / stiker):
+   - `max-w-[300px] w-full` → `max-w-full w-[300px]` (stiker `200px`).
+   - Sebelumnya di layar sempit media bisa memaksa lebar 300px; sekarang menyusut
+     mengikuti bubble dan hanya dibatasi lebar maksimumnya.
+
+**Bukti uji (Chrome headless, komponen asli):**
+
+| Viewport | Sebelum: chip | Sebelum: scroll | Sesudah: chip | Sesudah: scroll |
+|---|---|---|---|---|
+| 360px | 280px (tumpah 66,4px) | **YA** (410 vs 360) | 197,6px (di dalam bubble) | tidak (360 = 360) |
+| 390px | 280px (tumpah 66,4px) | **YA** (419 vs 390) | 197,6px (di dalam bubble) | tidak (390 = 390) |
+
+**Lingkup:** murni tampilan — tidak ada perubahan data, API, atau perilaku kirim pesan.
+`vite build` bersih.
+
+---
 
 # v4.6.17 — MediaViewer: Tombol Rotate 90° (siklus, tampilan saja) — 2026-11-23
 
