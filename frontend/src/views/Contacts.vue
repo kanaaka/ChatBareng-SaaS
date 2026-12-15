@@ -448,6 +448,16 @@
             </button>
           </div>
 
+          <!-- v4.6.28 — progress import kontak -->
+          <ImportProgressPanel
+            v-if="jobStore.active && jobStore.active.kind === 'contacts' && (!jobStore.active.minimized || jobStore.active.status === 'running')"
+            :job="jobStore.active"
+            :minimized="!!jobStore.active.minimized"
+            @minimize="jobStore.markMinimized()"
+            @restore="jobStore.markOpen()"
+            @dismiss="jobStore.dismiss"
+          />
+
           <div v-if="importResult" class="text-sm space-y-1">
             <p class="font-medium">Hasil import:</p>
             <div class="grid grid-cols-3 gap-2 text-center">
@@ -497,6 +507,8 @@ import { useAuthStore } from '../stores/auth'
 import { useToastStore } from '../stores/toast'
 import { useConfirm } from '../utils/confirm'
 import { useSocketStore } from '../stores/socket'
+import { useImportJobStore } from '../stores/importJob'
+import ImportProgressPanel from '../components/ImportProgressPanel.vue'
 import { tagDotClass } from '../utils/format'
 import PageShell from '../components/PageShell.vue'
 import ContactEditModal from '../components/ContactEditModal.vue'
@@ -509,6 +521,7 @@ import { useRouter } from 'vue-router'
 const API = import.meta.env.VITE_API_URL || ''
 const auth = useAuthStore()
 const toast = useToastStore()
+const jobStore = useImportJobStore()
 const { confirmAction } = useConfirm()
 const socketStore = useSocketStore()
 
@@ -937,6 +950,8 @@ async function runImport() {
   if (!importFile.value) return
   importing.value = true
   importResult.value = null
+  // v4.6.28 — progress bar import kontak
+  jobStore.startJob({ kind: 'contacts' })
   try {
     const formData = new FormData()
     formData.append('file', importFile.value)

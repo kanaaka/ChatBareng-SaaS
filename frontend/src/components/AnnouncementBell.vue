@@ -13,10 +13,10 @@
         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9" />
       </svg>
       <span
-        v-if="unreadCount > 0"
+        v-if="badgeCount > 0"
         class="absolute top-1 right-1 min-w-[18px] h-[18px] bg-red-500 text-white text-[10px] font-bold flex items-center justify-center rounded-full px-1"
       >
-        {{ unreadCount > 99 ? '99+' : unreadCount }}
+        {{ badgeCount > 99 ? '99+' : badgeCount }}
       </span>
     </button>
 
@@ -26,9 +26,24 @@
       class="absolute right-0 top-full mt-2 w-80 sm:w-96 bg-white border border-gray-200 rounded-lg shadow-xl z-50 max-h-[80vh] flex flex-col"
     >
       <div class="px-4 py-3 border-b border-gray-200 flex items-center justify-between">
-        <span class="font-semibold text-sm text-gray-800">Pengumuman</span>
+        <span class="font-semibold text-sm text-gray-800">Notifikasi</span>
         <!-- v0.9.0-r2 (audit fix #2): aksi + aksen pakai token M3 -->
         <button v-if="unreadCount > 0" @click="markAllRead" class="text-xs hover:underline m3-ann-action">Tandai sudah dibaca</button>
+      </div>
+
+      <!-- v4.6.28 — job import (progress + minimize ke sini) -->
+      <div v-if="jobStore.jobs.length" class="px-3 pt-3 pb-1 space-y-2 border-b border-gray-100">
+        <div class="text-xs font-semibold text-gray-500">Proses berjalan</div>
+        <ImportProgressPanel
+          v-for="job in jobStore.jobs.slice(0, 3)"
+          :key="job.id || job.startedAt"
+          :job="job"
+          compact
+          :minimized="!!job.minimized"
+          @minimize="jobStore.markMinimized()"
+          @restore="jobStore.markOpen()"
+          @dismiss="jobStore.dismiss()"
+        />
       </div>
 
       <div class="overflow-y-auto flex-1 p-2">
@@ -67,8 +82,11 @@
 <script setup>
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useAnnouncementsStore } from '../stores/announcements'
+import { useImportJobStore } from '../stores/importJob'
+import ImportProgressPanel from './ImportProgressPanel.vue'
 
 const store = useAnnouncementsStore()
+const jobStore = useImportJobStore()
 const open = ref(false)
 const expandedId = ref(null)
 const panelRef = ref(null)
@@ -82,11 +100,18 @@ const items = computed(() => {
 
 const unreadCount = computed(() => store.unreadCount)
 const loading = computed(() => store.loading)
+// v4.6.28 — badge lonceng gabungan: pengumuman belum dibaca + job import berjalan
+const runningJobs = computed(() => jobStore.jobs.filter((j) => j.status === 'running').length)
+const badgeCount = computed(() => unreadCount.value + runningJobs.value)
 
 function togglePanel() {
   open.value = !open.value
   if (open.value && !store.initialized) {
     store.fetchAll()
+  }
+  // v4.6.28 — sinkronkan job import saat panel dibuka (restore setelah reload)
+  if (open.value) {
+    jobStore.fetchJobs()
   }
 }
 

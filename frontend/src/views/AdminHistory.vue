@@ -88,6 +88,16 @@
             </button>
           </div>
 
+          <!-- v4.6.28 — progres import (bar + spinner + minimize ke lonceng) -->
+          <ImportProgressPanel
+            v-if="jobStore.active && jobStore.active.kind === 'history' && (!jobStore.active.minimized || jobStore.active.status === 'running')"
+            :job="jobStore.active"
+            :minimized="!!jobStore.active.minimized"
+            @minimize="minimizeImport"
+            @restore="jobStore.markOpen()"
+            @dismiss="jobStore.dismiss"
+          />
+
           <!-- Preview (dry-run) -->
           <div v-if="preview" class="p-4 bg-gray-50 rounded-lg text-sm">
             <div class="font-semibold mb-2">
@@ -310,17 +320,29 @@
 </template>
 
 <script setup>
-import { ref } from 'vue'
+import { ref, onMounted } from 'vue'
 import axios from 'axios'
 import PageShell from '../components/PageShell.vue'
+import ImportProgressPanel from '../components/ImportProgressPanel.vue'
 import { useAuthStore } from '../stores/auth'
 import { useSocketStore } from '../stores/socket'
+import { useImportJobStore } from '../stores/importJob'
 import { useConfirm } from '../utils/confirm'
 
 const API = import.meta.env.VITE_API_URL || ''
 const auth = useAuthStore()
 const socketStore = useSocketStore()
+const jobStore = useImportJobStore()
 const { confirmAction } = useConfirm()
+
+// v4.6.28 — pulihkan progress job kalau ada (setelah reload / balik halaman)
+onMounted(() => {
+  jobStore.initSockets()
+})
+
+function minimizeImport() {
+  jobStore.markMinimized()
+}
 
 // Export
 const exporting = ref(false)
@@ -419,19 +441,53 @@ async function importNow() {
   importing.value = true
   importError.value = ''
   importResult.value = null
+  // v4.6.28 — pakai mode async: server balas jobId cepat, progress lewat socket.
+  // Ini mencegah "Import gagal" palsu (504 timeout) saat import butuh menit-an.
+  jobStore.startJob({
+    kind: 'history',
+    totalChats: preview.value.chatsCreated + preview.value.chatsMerged,
+    totalMessages: preview.value.messagesAdded,
+  })
   try {
     const fd = new FormData()
     fd.append('file', file.value)
-    const res = await axios.post(`${API}/api/history/import`, fd, {
+    const res = await axios.post(`${API}/api/history/import?async=1`, fd, {
       headers: { 'Content-Type': 'multipart/form-data' },
     })
-    importResult.value = res.data
+    if (res.data?.jobId) {
+      jobStore.active.id = res.data.jobId
+      jobStore.active.totalChats = res.data.totalChats || jobStore.active.totalChats
+      jobStore.active.totalMessages = res.data.totalMessages || jobStore.active.totalMessages
+    }
     preview.value = null
+    // Polling ringan sebagai fallback kalau socket tidak tersambung.
+    pollJobUntilDone(res.data?.jobId)
   } catch (e) {
     importError.value = e.response?.data?.error || 'Import gagal'
+    jobStore.dismiss()
   } finally {
     importing.value = false
   }
+}
+
+// v4.6.28 — polling fallback (socket putus / tidak tersambung)
+let _pollTimer = null
+function pollJobUntilDone(jobId) {
+  if (!jobId) return
+  clearInterval(_pollTimer)
+  _pollTimer = setInterval(async () => {
+    try {
+      const res = await axios.get(`${API}/api/history/import/jobs/${jobId}`)
+      jobStore.applyProgress(res.data)
+      if (res.data?.status !== 'running') {
+        clearInterval(_pollTimer)
+        _pollTimer = null
+        if (res.data?.status === 'done') importResult.value = res.data
+      }
+    } catch {
+      // diam — socket utama masih jalan
+    }
+  }, 1500)
 }
 
 function handleLogout() {

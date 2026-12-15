@@ -9,6 +9,8 @@ const queue = require('../socket/queue')
 const plans = require('../services/plans')
 // v3.7 — anti-duplicate re-link kontak orphan (helper shared C1–C4)
 const { relinkOrphanContact } = require('../utils/contactRelink')
+// v4.6.28 — job progress (progress bar + minimize ke lonceng)
+const importJob = require('../services/importJob')
 
 // v3.0 — Isolasi tenant: kontak = tenant-scoped; chat find-or-create by [tenantId, waJid]
 const rt = [requireAuth, requireTenant]
@@ -605,6 +607,36 @@ router.post('/import', ...rt, csvUpload.single('file'), async (req, res) => {
     const total = lines.length - startIdx
     const seenPhones = new Set()
 
+    // v4.6.28 — job tracker: progress bar untuk import kontak
+    const job = importJob.createJob({
+      tenantId: req.tenantId,
+      userId: req.user?.id || null,
+      kind: 'contacts',
+      totalChats: total,
+      totalMessages: 0,
+    })
+    const emitProgress = (snap) => broadcast.emitToTenant(req.tenantId, 'import_progress', snap)
+    emitProgress(importJob.snapshot(job))
+    let _lastEmit = 0
+    let _rowsDone = 0
+    // v4.6.28 — progress per baris (throttle 500ms), dipanggil juga di jalur skip
+    const progressRow = (rowsDone) => {
+      const t = Date.now()
+      if (t - _lastEmit >= 500) {
+        _lastEmit = t
+        emitProgress({
+          ...importJob.snapshot(job),
+          doneChats: rowsDone,
+          totalChats: total,
+          percent: total ? Math.min(100, Math.round((rowsDone / total) * 100)) : 0,
+          chatsCreated: created,
+          messagesAdded: updated,
+          messagesSkipped: skipped,
+          errors: errors.length,
+        })
+      }
+    }
+
     // v3.4 — kuota kontak: hitung NEW rows yang akan dibuat vs sisa kuota SEBELUM commit
     // (dedup: baris baru = nama/phone valid, belum ada di DB, belum duplikat dalam CSV)
     const quota = await plans.checkContactQuota(req.tenantId)
@@ -644,6 +676,7 @@ router.post('/import', ...rt, csvUpload.single('file'), async (req, res) => {
 
       if (!name && !phone) {
         skipped++
+        progressRow(i - startIdx + 1)
         continue
       }
 
@@ -652,6 +685,7 @@ router.post('/import', ...rt, csvUpload.single('file'), async (req, res) => {
         skipped++
         errors.push({ line: lineNo, message: `Duplikat nomor dalam file: ${phoneRaw}` })
         if (errors.length >= 10) break
+        progressRow(i - startIdx + 1)
         continue
       }
       if (phone) seenPhones.add(phone)
@@ -663,6 +697,7 @@ router.post('/import', ...rt, csvUpload.single('file'), async (req, res) => {
         errors.push({ line: lineNo, message: `Format tanggal lahir tidak valid: ${birthInput}` })
         skipped++
         if (errors.length >= 10) break
+        progressRow(i - startIdx + 1)
         continue
       }
 
@@ -672,6 +707,7 @@ router.post('/import', ...rt, csvUpload.single('file'), async (req, res) => {
         errors.push({ line: lineNo, message: `Gender tidak valid: ${genderInput}` })
         skipped++
         if (errors.length >= 10) break
+        progressRow(i - startIdx + 1)
         continue
       }
 
@@ -694,6 +730,7 @@ router.post('/import', ...rt, csvUpload.single('file'), async (req, res) => {
           await prisma.contact.update({ where: { id: existing.id }, data })
           updated++
         }
+        progressRow(i - startIdx + 1)
         continue
       }
 
@@ -718,9 +755,15 @@ router.post('/import', ...rt, csvUpload.single('file'), async (req, res) => {
         },
       })
       created++
+      progressRow(i - startIdx + 1)
     }
 
-    res.json({ created, updated, skipped, total, errors })
+    // v4.6.28 — job selesai
+    importJob.finishJob(job.id, {})
+    emitProgress({ ...importJob.snapshot(job), status: 'done', percent: 100, doneChats: total, totalChats: total,
+      chatsCreated: created, messagesAdded: updated, messagesSkipped: skipped, errors: errors.length })
+
+    res.json({ created, updated, skipped, total, errors, jobId: job.id })
   } catch (e) {
     console.error('Import contacts error:', e)
     res.status(500).json({ error: 'Internal server error' })
