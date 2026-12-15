@@ -1,9 +1,18 @@
 const jwt = require('jsonwebtoken')
 const bcrypt = require('bcryptjs')
+const crypto = require('crypto')
 const config = require('./config')
+// v4.6.29 — token revocation (jti blacklist + tokenVersion)
+const tokenRevocation = require('./services/tokenRevocation')
 
 function signToken(payload) {
-  return jwt.sign(payload, config.jwtSecret, { expiresIn: config.jwtExpiry })
+  // v4.6.29 — setiap token dapat jti unik (untuk logout per-device)
+  // + tokenVersion user (untuk logout semua device).
+  const withJti = {
+    ...payload,
+    jti: payload.jti || crypto.randomUUID(),
+  }
+  return jwt.sign(withJti, config.jwtSecret, { expiresIn: config.jwtExpiry })
 }
 
 // v3.0 — short-lived token (impersonate superadmin → view-as tenant)
@@ -13,10 +22,33 @@ function signShortToken(payload, expiresIn = '30m') {
 
 function verifyToken(token) {
   try {
-    return jwt.verify(token, config.jwtSecret)
+    const decoded = jwt.verify(token, config.jwtSecret)
+    // v4.6.29 — cek blacklist jti (logout per-device). Sync, tanpa DB.
+    if (decoded && decoded.jti && tokenRevocation.isTokenRevoked(decoded.jti)) {
+      return null
+    }
+    return decoded
   } catch {
     return null
   }
+}
+
+/**
+ * v4.6.29 — verifikasi penuh: jwt + jti blacklist + tokenVersion (async, DB).
+ * Dipakai di requireAuth. Kalau tokenVersion user sudah naik (logout semua
+ * device / ganti password), token ditolak.
+ */
+async function verifyTokenFull(token) {
+  const decoded = verifyToken(token)
+  if (!decoded) return null
+  try {
+    const stale = await tokenRevocation.isTokenVersionStale(require('./prisma'), decoded)
+    if (stale) return null
+  } catch {
+    // DB error — jangan blokir login normal; fail-open hanya untuk kasus
+    // DB tidak bisa dibaca (jarang). Revocation tetap jalan saat DB sehat.
+  }
+  return decoded
 }
 
 async function hashPassword(password) {
@@ -28,13 +60,14 @@ async function comparePassword(password, hash) {
 }
 
 // Express middleware: require auth
-function requireAuth(req, res, next) {
+async function requireAuth(req, res, next) {
   const header = req.headers.authorization
   if (!header || !header.startsWith('Bearer ')) {
     return res.status(401).json({ error: 'No token provided' })
   }
   const token = header.slice(7)
-  const decoded = verifyToken(token)
+  // v4.6.29 — verifyTokenFull (jwt + jti + tokenVersion)
+  const decoded = await verifyTokenFull(token)
   if (!decoded) {
     return res.status(401).json({ error: 'Invalid or expired token' })
   }
@@ -167,6 +200,7 @@ module.exports = {
   signToken,
   signShortToken,
   verifyToken,
+  verifyTokenFull,
   hashPassword,
   comparePassword,
   requireAuth,

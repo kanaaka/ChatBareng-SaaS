@@ -457,6 +457,12 @@ router.post(
       if (!tenant) return res.status(404).json({ error: 'Tenant not found' })
 
       const username = req.body.username.trim()
+      // v4.6.29 — password policy (paritas desain-app)
+      const { validatePassword } = require('../services/passwordPolicy')
+      const policyErrors = validatePassword(req.body.password, username)
+      if (policyErrors.length > 0) {
+        return res.status(400).json({ error: policyErrors[0], errors: policyErrors })
+      }
       // v3.4.1 — unik GLOBAL + case-insensitive lintas tenant (paritas users.js POST)
       const conflict = await usernameGuard.findConflict(username)
       if (conflict) {

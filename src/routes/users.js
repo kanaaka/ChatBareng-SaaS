@@ -72,6 +72,13 @@ router.post('/', ...rt, requireAdmin, createUserValidation, async (req, res) => 
 
     const { username, password, role } = req.body
 
+    // v4.6.29 — password policy (paritas desain-app)
+    const { validatePassword } = require('../services/passwordPolicy')
+    const policyErrors = validatePassword(password, username)
+    if (policyErrors.length > 0) {
+      return res.status(400).json({ error: policyErrors[0], errors: policyErrors })
+    }
+
     // v3.4.1 — username unik GLOBAL lintas tenant + case-insensitive (request owner
     // 2026-09-22 18:50): username = kunci login satu ruang nama untuk SEMUA tenant.
     // DB @unique hanya case-sensitive → guard menambah CI-check + saran username.
@@ -122,7 +129,15 @@ router.put('/:id', ...rt, requireAdmin, updateUserValidation, async (req, res) =
     const data = {}
     if (role) data.role = role
     if (status) data.status = status
-    if (password) data.passwordHash = await hashPassword(password)
+    if (password) {
+      // v4.6.29 — password policy (paritas desain-app)
+      const { validatePassword } = require('../services/passwordPolicy')
+      const policyErrors = validatePassword(password, req.body.username || '')
+      if (policyErrors.length > 0) {
+        return res.status(400).json({ error: policyErrors[0], errors: policyErrors })
+      }
+      data.passwordHash = await hashPassword(password)
+    }
     
     // v3 — target harus satu tenant (lintas tenant → 403); super_admin tidak bisa diubah dari sini
     const target = await prisma.user.findFirst({ where: { id, tenantId: req.tenantId, role: { not: 'super_admin' } } })

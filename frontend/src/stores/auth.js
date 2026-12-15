@@ -88,6 +88,15 @@ export const useAuthStore = defineStore('auth', {
       }
     },
     logout() {
+      // v4.6.29 — beritahu server untuk revoke token ini (jti). Fire-and-forget
+      // (tidak block UI logout); pakai token yang masih ada sebelum dihapus.
+      try {
+        if (this.token) {
+          axios.post(`${API}/api/auth/logout`, {}, {
+            headers: { Authorization: `Bearer ${this.token}` },
+          }).catch(() => {})
+        }
+      } catch { /* best-effort */ }
       this.token = ''
       this.user = null
       this.tenants = null
