@@ -1649,6 +1649,17 @@ function onHistoryImported() {
 // admin di tab All (assignedTo ter-update). fetchChats sudah recompute
 // unreadTotal; recompute eksplisit di sini sebagai safety net.
 let assignedToRefetchTimer = null
+// v4.6.33 — debounce refetch list utk event 'resolved' (clear-queue massal):
+// 1632 chat_update berturut-turut → SATU fetchChats setelah 300ms tenang.
+let resolvedRefetchTimer = null
+function scheduleResolvedRefetch() {
+  clearTimeout(resolvedRefetchTimer)
+  resolvedRefetchTimer = setTimeout(() => {
+    resolvedRefetchTimer = null
+    if (chats.loadingChats) return // fetch sudah jalan, coalesce di store
+    chats.fetchChats(chats.filterParams).catch(() => {})
+  }, 300)
+}
 function scheduleAssignedToListSync() {
   clearTimeout(assignedToRefetchTimer)
   assignedToRefetchTimer = setTimeout(async () => {
@@ -1741,11 +1752,17 @@ function onChatUpdate(data) {
   }
   // v0.1.27 — realtime resolve: kalau chat belum ada di snapshot list (admin nunggu
   // di tab Resolved) ATAU filter aktif mengecualikan resolved (mine/unassigned),
-  // refetch supaya perubahan langsung kelihatan tanpa pindah tab
+  // refetch supaya perubahan langsung kelihatan tanpa pindah tab.
+  //
+  // v4.6.33 — clear-queue mengemit chat_update status='resolved' PER CHAT
+  // (1632 chat di Mazaya). Tiap event memicu fetchChats tanpa debounce →
+  // ribuan request paralel, loadingChats flip-flop → list kedip/ kosong.
+  // Sekarang: debounce 300ms, dan bulkCleared (event clear-queue) cukup
+  // SATU refetch setelah gelombang selesai (debounce yang sama).
   if (data.status === 'resolved') {
     const inList = chats.chats.some(c => c.id === data.chatId)
     if (!inList || filter.value === 'mine' || filter.value === 'unassigned') {
-      chats.fetchChats(chats.filterParams)
+      scheduleResolvedRefetch()
     }
   }
 
