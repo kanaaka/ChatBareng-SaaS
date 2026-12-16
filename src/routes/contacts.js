@@ -647,6 +647,12 @@ router.post('/import', ...rt, csvUpload.single('file'), async (req, res) => {
           .filter(Boolean)
       )
       let newCount = 0
+      // v4.6.31 — FIX: loop pra-hitung kuota memakai Set SENDIRI.
+      // Sebelumnya ia memakai `seenPhones` yang juga dipakai loop import di bawah
+      // → setiap phone masuk ke seenPhones di sini, lalu loop import menganggap
+      // SEMUA baris sebagai "Duplikat nomor dalam file" → created=0, break setelah
+      // 10 error, progress 0% lalu lonceng bilang 100% (selesai).
+      const countedPhones = new Set()
       for (let i = startIdx; i < lines.length; i++) {
         const cols = lines[i].split(delimiter).map((c) => c.trim().replace(/^"(.*)"$/, '$1'))
         const name = nameCol >= 0 ? (cols[nameCol] || '') : ''
@@ -654,8 +660,8 @@ router.post('/import', ...rt, csvUpload.single('file'), async (req, res) => {
         const phoneNorm = normalizePhone(phoneRaw)
         const phone = phoneNorm.valid ? phoneNorm.normalized : null
         if (!name && !phone) continue
-        if (phone && (seenPhones.has(phone) || existingPhones.has(phone))) continue
-        if (phone) seenPhones.add(phone)
+        if (phone && (countedPhones.has(phone) || existingPhones.has(phone))) continue
+        if (phone) countedPhones.add(phone)
         newCount++
       }
       if (quota.count + newCount > quota.max) {
