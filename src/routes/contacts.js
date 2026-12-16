@@ -25,6 +25,80 @@ const csvUpload = multer({
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/
 
+/**
+ * v4.6.32 — Parser satu baris CSV yang mengerti kutipan RFC 4180.
+ *
+ * Sebelumnya import memakai `line.split(delimiter)` — itu pecah di koma
+ * di dalam field ber-kutip. Export sendiri (csvEscape) mengutip field yang
+ * berisi koma/kutip/baris-baru, jadi file hasil export bisa gagal di-import:
+ *   "Shinta Dewi | Marketer LM Antam, UBS",628983344722,,,...
+ * split → 10 kolom (bukan 9) → gender terbaca "628983344722" sebagai
+ * birth_date → "Format tanggal lahir tidak valid" → error ke-10 → break.
+ * Hasil: import berhenti di 573 dari 5148 baris.
+ *
+ * Parser ini: kutip di awal field → kumpulkan sampai kutip penutup, "" = " .
+ */
+function parseCsvLine(line, delimiter = ',') {
+  const out = []
+  let cur = ''
+  let i = 0
+  let inQuotes = false
+  while (i < line.length) {
+    const ch = line[i]
+    if (inQuotes) {
+      if (ch === '"') {
+        if (line[i + 1] === '"') { cur += '"'; i += 2; continue }
+        inQuotes = false; i++; continue
+      }
+      cur += ch; i++; continue
+    }
+    if (ch === '"' && cur === '') { inQuotes = true; i++; continue }
+    if (ch === delimiter) { out.push(cur); cur = ''; i++; continue }
+    cur += ch; i++
+  }
+  out.push(cur)
+  return out
+}
+
+/**
+ * v4.6.32 — Parser CSV penuh (bukan per baris) untuk import kontak.
+ *
+ * Field yang dikutip boleh berisi newline (export csvEscape mengutip nilai
+ * berisi \n). Kalau file di-split per baris dulu (`csvText.split(/\r?\n/)`),
+ * satu record jadi terbelah dua → kolom bergeser → "Format tanggal lahir
+ * tidak valid" → error ke-10 → import berhenti di 573 dari 5148 baris.
+ * (Di file Mazaya: catatan kontak berisi baris baru → 1548 dari 5148 baris
+ * terlihat punya kolom != 9.)
+ *
+ * @returns {string[][]} array of records (masing-masing array of field)
+ */
+function parseCsvRecords(text, delimiter = ',') {
+  const records = []
+  let row = []
+  let cur = ''
+  let inQuotes = false
+  let i = 0
+  while (i < text.length) {
+    const ch = text[i]
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') { cur += '"'; i += 2; continue }
+        inQuotes = false; i++; continue
+      }
+      cur += ch; i++; continue
+    }
+    if (ch === '"' && cur === '') { inQuotes = true; i++; continue }
+    if (ch === delimiter) { row.push(cur); cur = ''; i++; continue }
+    if (ch === '\n') { row.push(cur); cur = ''; records.push(row); row = []; i++; continue }
+    if (ch === '\r') { i++; continue }
+    cur += ch; i++
+  }
+  // record terakhir (tanpa newline penutup)
+  if (cur.length > 0 || row.length > 0) { row.push(cur); records.push(row) }
+  // buang record yang benar-benar kosong (semua field kosong)
+  return records.filter((r) => r.some((f) => String(f).trim().length > 0))
+}
+
 function normalizePhone(raw) {
   if (!raw) return { normalized: '', valid: false, reason: 'Empty' }
   let phone = String(raw).replace(/[\s\-().]/g, '')
@@ -567,23 +641,34 @@ router.post('/import', ...rt, csvUpload.single('file'), async (req, res) => {
     }
 
     const csvText = req.file.buffer.toString('utf-8')
-    const lines = csvText.split(/\r?\n/).filter((l) => l.trim().length > 0)
-    if (lines.length === 0) {
+
+    // v4.6.32 — parser CSV penuh (newline di dalam field ber-kutip).
+    // Sebelumnya `csvText.split(/\r?\n/)` memecah record di tengah field
+    // catatan ber-newline → kolom bergeser → error bertubi → break di 10 error.
+    // Deteksi delimiter dari baris header (sebelum parse record).
+    const firstRaw = csvText.split(/\r?\n/)
+      .find((l) => l.trim().length > 0) || ''
+    if (!firstRaw) {
       return res.status(400).json({ error: 'CSV file is empty' })
     }
-
-    const firstRaw = lines[0]
     const semicolonCount = (firstRaw.match(/;/g) || []).length
     const commaCount = (firstRaw.match(/,/g) || []).length
     const delimiter = semicolonCount > commaCount ? ';' : ','
+
+    const records = parseCsvRecords(csvText, delimiter)
+    if (records.length === 0) {
+      return res.status(400).json({ error: 'CSV file is empty' })
+    }
 
     const firstLine = firstRaw.toLowerCase()
     let startIdx = 0
     let headers = []
     if (firstLine.includes('name') || firstLine.includes('phone') || firstLine.includes('nomor') || firstLine.includes('nama')) {
       startIdx = 1
-      headers = firstRaw.split(delimiter).map((h) => h.trim().toLowerCase())
+      headers = parseCsvLine(firstRaw, delimiter).map((h) => h.trim().toLowerCase())
     }
+    // v4.6.32 — baris data = record CSV (bukan baris teks)
+    const lines = records // array of array of field (record CSV penuh)
 
     const colIndex = (names) => {
       for (const name of names) {
@@ -654,7 +739,7 @@ router.post('/import', ...rt, csvUpload.single('file'), async (req, res) => {
       // 10 error, progress 0% lalu lonceng bilang 100% (selesai).
       const countedPhones = new Set()
       for (let i = startIdx; i < lines.length; i++) {
-        const cols = lines[i].split(delimiter).map((c) => c.trim().replace(/^"(.*)"$/, '$1'))
+        const cols = lines[i].map((c) => String(c).trim())
         const name = nameCol >= 0 ? (cols[nameCol] || '') : ''
         const phoneRaw = phoneCol >= 0 ? (cols[phoneCol] || '') : ''
         const phoneNorm = normalizePhone(phoneRaw)
@@ -674,7 +759,7 @@ router.post('/import', ...rt, csvUpload.single('file'), async (req, res) => {
 
     for (let i = startIdx; i < lines.length; i++) {
       const lineNo = i + 1
-      const cols = lines[i].split(delimiter).map((c) => c.trim().replace(/^"(.*)"$/, '$1'))
+      const cols = lines[i].map((c) => String(c).trim())
       const name = nameCol >= 0 ? (cols[nameCol] || '') : ''
       const phoneRaw = phoneCol >= 0 ? (cols[phoneCol] || '') : ''
       const phoneNorm = normalizePhone(phoneRaw)
