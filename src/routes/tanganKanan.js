@@ -5,7 +5,7 @@ const path = require('path')
 const fs = require('fs')
 const config = require('../config')
 const prisma = require('../prisma')
-const { requireAuth, requireAdmin, requireTenant, verifyToken, resolveTenant } = require('../auth')
+const { requireAuth, requireAdmin, requireTenant, verifyToken, verifyTokenFull, resolveTenant } = require('../auth')
 // v3.4 — kuota Tangan Kanan per-tenant (spec §4: hanya TK; media chat/blast tidak ikut)
 const plans = require('../services/plans')
 const { saveMedia, loadMedia, resolveMediaFilePath } = require('../wa/media')
@@ -22,9 +22,11 @@ const upload = multer({
 })
 
 // Flexible auth (supports query param for download via <img>/etc)
-function requireAuthFlexible(req, res, next) {
-  const tryDecode = (token) => {
-    const decoded = verifyToken(token)
+async function requireAuthFlexible(req, res, next) {
+  // v4.6.34 — verifyTokenFull: logout / logout-all / reset password berlaku juga
+  // untuk download via ?token= (dulu sync verifyToken → revocation tidak dicek).
+  const tryDecode = async (token) => {
+    const decoded = await verifyTokenFull(token)
     if (decoded) {
       req.user = decoded
       resolveTenant(req, res, () => next())
@@ -34,11 +36,11 @@ function requireAuthFlexible(req, res, next) {
   }
   const header = req.headers.authorization
   if (header && header.startsWith('Bearer ')) {
-    if (tryDecode(header.slice(7))) return
+    if (await tryDecode(header.slice(7))) return
   }
   const queryToken = req.query.token
   if (queryToken) {
-    if (tryDecode(queryToken)) return
+    if (await tryDecode(queryToken)) return
   }
   return res.status(401).json({ error: 'No valid token provided' })
 }

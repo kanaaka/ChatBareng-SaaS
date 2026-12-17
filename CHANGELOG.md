@@ -1,3 +1,129 @@
+# v4.6.28–v4.6.35 — Import async + progress, hardening keamanan, ack `<status>` (akar tuli ~50 menit), CSV RFC4180, tab Resolved kedip, penutupan celah revokasi token + follow-up audit r2 — 2026-12-16/17
+
+
+Rilis gabungan 7 patch line (v4.6.28 → v4.6.34) di atas `main` IT `v4.6.27`.
+`version.json` → `v4.6.35`. Skema: 1 kolom ADDITIVE (`User.tokenVersion`), aman lewat
+`prisma migrate deploy` / prestart-migrate guard v2.
+
+## v4.6.35 — Follow-up audit r2 (impersonation token, CSV baris kosong, socket auth)
+
+- **HIGH (Haiku)** — `POST /api/sa/impersonate/:tenantId` menerbitkan token via
+  `signShortToken` TANPA `tokenVersion`. Sejak `verifyTokenFull` mengecek versi
+  (fallback `tokenVersion ?? 0`), superadmin yang pernah logout-all / ganti password
+  (versi > 0) selalu ditolak saat impersonasi. Sekarang payload menyertakan
+  `tokenVersion` superadmin saat itu (dibaca dari DB).
+- **MEDIUM (Haiku/Argon)** — `firstRecordRaw` mengembalikan `""` untuk file yang
+  diawali baris kosong (`"\nnama,phone"`) → 400 "CSV file is empty". Sekarang baris
+  kosong di awal dilewati; helper diekspor (`_firstRecordRaw`) untuk uji perilaku.
+- **MEDIUM (Haiku/Argon)** — `io.on('connection', async …)` meng-await
+  `verifyTokenFull` sebelum listener dipasang (event klien bisa hilang saat cache
+  versi miss). Verifikasi pindah ke middleware `io.use()`; handler connection sinkron
+  lagi dan memakai `socket.data.authUser`.
+- **LOW (Argon)** — `DELETE /api/users/:id` tidak membuang cache tokenVersion user
+  yang dihapus; sekarang `invalidateVersionCache(id)` dipanggil setelah transaksi.
+- Test: 58 kasus (6 baru, termasuk uji perilaku `firstRecordRaw` + `failJob`).
+
+## v4.6.34 — Penutupan temuan audit r1 (token revocation + lifecycle job import)
+
+Audit independen atas rilis ini (Gemini 4 Argon: GO-WITH-NOTES; Claude Haiku 5.5: NO-GO)
+menemukan celah nyata pada lapis revokasi token yang baru dipasang di v4.6.29:
+
+- **HIGH — `change-password` memanggil `tokenRevocation._resetAll()`.** Fungsi itu
+  menghapus `revokedJti` milik SEMUA user → semua perangkat yang sudah logout via
+  `/logout` hidup lagi sampai tokennya kedaluwarsa. Diganti
+  `invalidateVersionCache(user.id)` (hanya cache versi user itu).
+- **HIGH — `isTokenVersionStale` mengembalikan `false` saat `payload.userId == null`.**
+  Token pra-v4.6.29 (membawa `id` saja, tanpa `userId`/`tokenVersion`) dan token
+  impersonasi (`signShortToken`) lolos dari `logout-all` dan ganti password sampai
+  ±24 jam. Sekarang fallback ke `payload.id`.
+- **MEDIUM — handshake socket & route `?token=` masih memakai `verifyToken` sinkron.**
+  `src/socket/handler.js`, `src/routes/media.js`, `src/routes/tanganKanan.js`,
+  `src/routes/branding.js` kini memakai `verifyTokenFull` (jti + tokenVersion).
+- **MEDIUM — `PUT /api/users/:id`**: validasi password memakai `req.body.username`
+  (kosong saat admin reset) bukan username target; reset password / nonaktifkan user
+  tidak menaikkan `tokenVersion`. Keduanya diperbaiki.
+- **MEDIUM — job import tidak pernah ditutup gagal.** Kuota 403 / exception di tengah
+  import meninggalkan job `running` selamanya (panel progres + lonceng nyangkut).
+  Sekarang `importJob.failJob` + emit `import_progress status='failed'` di kedua jalur.
+- **MEDIUM — deteksi delimiter/header CSV masih split baris fisik lebih dulu**
+  (`csvText.split(/\r?\n/)`). CSV tanpa header yang field pertamanya berisi newline
+  dalam kutip terbaca terpotong. Ganti dengan `firstRecordRaw` (RFC-aware) + guard
+  baris data (baris data yang kebetulan memuat kata "nama" tidak lagi dikira header).
+- **LOW — `loginLockout.state` tanpa sweep** (username acak dari IP mana pun menumpuk
+  selamanya). Tambah `sweep()` (dipanggil saat Map > 5000) + prune oportunistik
+  `revokedJti` saat > 1000.
+
+Test: `tests/v4634-security-followups.test.js` (9 kasus). Total suite 52 pass.
+
+## v4.6.33 — Chat list kedip setelah clear-queue (refetch storm + race)
+
+Laporan: setelah import chat lama lalu Clear Queue (1.632 chat di-resolve), tab
+"Resolved" kedip dan tampil kosong; logout/login baru chat muncul.
+Bukti nginx: 1.468 `GET /api/chats`, puncak 269/detik.
+
+- `frontend/src/stores/chats.js`: `fetchChats` COALESCE (satu in-flight + satu putaran
+  lagi dengan params terbaru) + sequence guard (respons basi diabaikan) + `loadingChats`
+  hanya `true` saat list masih kosong.
+- `frontend/src/views/Dashboard.vue`: `scheduleResolvedRefetch()` debounce 300 ms.
+- Test: `tests/v4633-chatlist-refetch-storm.test.js` (5 kasus).
+
+## v4.6.32 — Parser CSV RFC4180 (koma & newline di field ber-kutip)
+
+`csvText.split(/\r?\n/)` + `line.split(delimiter)` memecah record di tengah field
+ber-kutip. File hasil export sendiri (`csvEscape`) gagal di-import: 1.548 dari 5.148
+baris ber-kolom salah → error ke-10 → berhenti di 573.
+Ganti dengan `parseCsvRecords()` (state machine: kutip, `""`, newline dalam kutip).
+Test: `tests/v4632-csv-quoted-fields.test.js` (4 kasus).
+
+## v4.6.31 — Import CSV selalu 0 created saat tenant punya kuota kontak
+
+Set dedup `seenPhones` dipakai dua loop (pra-hitung kuota + loop import) → loop import
+menganggap SEMUA nomor duplikat → `created=0`, break di 10 error, progres nyangkut 0%
+lalu lonceng bilang 100%. Loop pra-hitung kini memakai `countedPhones` sendiri.
+Test: `tests/v4631-contacts-import-dupbug.test.js` (3 kasus).
+
+## v4.6.30 — Ack stanza `<status>`: akar masalah nomor "Connected tapi tuli" tiap ~50 menit
+
+Bug Baileys WhiskeySockets/Baileys#2858 (fixed upstream v7.0.1 / PR #2958): WhatsApp
+mengirim update status kontak sebagai stanza TOP-LEVEL `<status>`, bukan
+`<message from="status@broadcast">`. Baileys 7.0.0-rc14 tidak punya handler untuk tag
+itu → stanza tidak pernah di-ACK → ~50 menit kemudian server menutup stream dengan
+`stream:error { ack class="status" }` → dipetakan ke 500 (badSession) → reconnect →
+siklus berulang. Antrean offline menumpuk; setelah >100 tertunda pesan masuk berhenti
+walau socket tetap terbuka.
+
+Perbaikan: pasang `sock.ws.on('CB:status', …)` → `buildAckStanza(node, undefined, sock.user.id)`
+→ `sock.sendNode(stanza)` (persis PR #2958 / tulir/whatsmeow a2381054). Tanpa upgrade
+dependency. Test: `tests/v4630-status-ack.test.js` (3 kasus).
+
+## v4.6.29 — Hardening keamanan (paritas desain-app)
+
+- `passwordPolicy.js`: min 10 karakter, maks 72 byte (batas bcrypt), 3 dari 4 kelas
+  karakter, blocklist password umum, larang memuat username, tolak 4 karakter sama
+  berurutan. Dipakai di 4 jalur (create user, update user, change-password, superadmin
+  buat admin tenant).
+- `loginLockout.js`: 5 gagal / 15 menit → terkunci 15 menit (lintas IP), reset saat
+  sukses; melengkapi limiter per-IP yang sudah ada.
+- Login timing-safe: username tidak ada → tetap `bcrypt.compare` terhadap hash dummy.
+- `User.tokenVersion` (Int default 0) + `POST /api/auth/logout-all`; ganti password
+  menaikkan versi. `POST /api/auth/logout` mencabut `jti` token ini saja.
+- UI Settings: tombol "Logout (device ini)" + "Logout semua device".
+- Test: `tests/v4629-security-hardening.test.js` (14 kasus).
+
+## v4.6.28 — Import async + progress bar + minimize ke lonceng
+
+- `src/services/importJob.js` + `src/routes/history.js`: `?async=1` membalas `jobId`
+  cepat (tidak kena 504 untuk import 5.800 chat / 38 rb pesan), emit socket
+  `import_progress` (tenant-scoped), `GET /api/history/import/jobs` & `/:id` untuk
+  restore setelah reload.
+- UI: `ImportProgressPanel.vue` + `importJob` store, tombol "Minimize ke notifikasi",
+  `AnnouncementBell` menampilkan job berjalan; import kontak CSV ikut punya progress
+  per baris.
+- Perilaku engine import tidak berubah (APPEND + dedup, transaksi per-chat).
+- Test: `tests/v4628-import-progress.test.js` (5 kasus).
+
+---
+
 # v4.6.23 — pesan pelanggan yang hilang karena tipe belum dipetakan + link preview — 2026-12-08
 
 **Latar.** Setelah v4.6.22 dipasang dan koneksi stabil, masih ada laporan berbeda:

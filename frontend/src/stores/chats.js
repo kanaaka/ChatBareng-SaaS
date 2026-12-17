@@ -19,23 +19,73 @@ export const useChatsStore = defineStore('chats', {
     // di mana semua refetch pakai buildFilterParams() lokal milik Dashboard)
     filterParams: {},
     unreadTotal: 0, // v0.2.0 — total unread di list aktif (badge homerow)
+    // v4.6.33 — guard coalesce fetchChats (bukan state UI; tidak dirender)
+    _fetchInFlight: null,
+    _fetchPending: false,
+    _pendingParams: null,
+    _fetchSeq: 0,
   }),
   actions: {
     async fetchChats(extraParams = {}) {
-      this.loadingChats = true
-      try {
-        // v0.2.0 — jika caller tidak kasih params, pakai shared filterParams;
-        // kalau kasih object kosong eksplisit, itu berarti tanpa filter (semua
-        // caller existing selalu pass params).
-        const params = { filter: this.filter, ...(Object.keys(extraParams).length ? extraParams : this.filterParams) }
-        const res = await axios.get(`${API}/api/chats`, { params })
-        this.chats = res.data.chats
-        this.unreadTotal = this.chats.reduce((n, c) => n + (c.unreadCount || 0), 0)
-      } catch (e) {
-        console.error('Fetch chats error:', e)
-      } finally {
-        this.loadingChats = false
+      // v4.6.33 — COALESCE + SEQ GUARD (fix list kedip saat clear-queue).
+      //
+      // Latar: clear-queue mengemit chat_update status='resolved' PER CHAT
+      // (1632 chat di Mazaya). Sebelumnya tiap event memicu fetchChats →
+      // ribuan request paralel, loadingChats flip-flop, response basi bisa
+      // menimpa yang baru (race) → tab Resolved kedip / kosong.
+      //
+      // Aturan sekarang:
+      //   - hanya SATU fetch in-flight. Permintaan baru selama in-flight cuma
+      //     menandai pending + menyimpan params terbaru.
+      //   - setelah selesai, kalau pending → satu putaran lagi dengan PARAMS
+      //     TERBARU (bukan params lama milik fetch yang sedang jalan).
+      //   - sequence number: response yang datang terlambat (params sudah
+      //     berganti) diabaikan.
+      //   - loadingChats hanya true saat list masih kosong (first load) supaya
+      //     refetch di latar tidak mengganti list dengan teks "Loading...".
+      const snapshot = () => ({
+        filter: this.filter,
+        ...(Object.keys(extraParams).length ? extraParams : this.filterParams),
+      })
+      this._pendingParams = snapshot()
+
+      if (this._fetchInFlight) {
+        this._fetchPending = true
+        return this._fetchInFlight
       }
+
+      const firstLoad = !this.chats || this.chats.length === 0
+      if (firstLoad) this.loadingChats = true
+
+      const runOnce = async () => {
+        const params = this._pendingParams
+        this._pendingParams = null
+        const seq = (this._fetchSeq = (this._fetchSeq || 0) + 1)
+        try {
+          const res = await axios.get(`${API}/api/chats`, { params })
+          // abaikan response basi (sudah ada permintaan lebih baru)
+          if (seq !== this._fetchSeq) return
+          this.chats = res.data.chats
+          this.unreadTotal = this.chats.reduce((n, c) => n + (c.unreadCount || 0), 0)
+        } catch (e) {
+          console.error('Fetch chats error:', e)
+        }
+      }
+
+      this._fetchInFlight = (async () => {
+        try {
+          await runOnce()
+          // ada permintaan datang selagi in-flight → satu putaran lagi (params terbaru)
+          while (this._fetchPending) {
+            this._fetchPending = false
+            await runOnce()
+          }
+        } finally {
+          this._fetchInFlight = null
+          this.loadingChats = false
+        }
+      })()
+      return this._fetchInFlight
     },
     async fetchChat(chatId) {
       this.loadingMessages = true

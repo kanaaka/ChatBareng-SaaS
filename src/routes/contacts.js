@@ -9,6 +9,8 @@ const queue = require('../socket/queue')
 const plans = require('../services/plans')
 // v3.7 — anti-duplicate re-link kontak orphan (helper shared C1–C4)
 const { relinkOrphanContact } = require('../utils/contactRelink')
+// v4.6.28 — job progress (progress bar + minimize ke lonceng)
+const importJob = require('../services/importJob')
 
 // v3.0 — Isolasi tenant: kontak = tenant-scoped; chat find-or-create by [tenantId, waJid]
 const rt = [requireAuth, requireTenant]
@@ -22,6 +24,99 @@ const csvUpload = multer({
 // ─── Helpers ──────────────────────────────────────────────────────────
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/
+
+/**
+ * v4.6.32 — Parser satu baris CSV yang mengerti kutipan RFC 4180.
+ *
+ * Sebelumnya import memakai `line.split(delimiter)` — itu pecah di koma
+ * di dalam field ber-kutip. Export sendiri (csvEscape) mengutip field yang
+ * berisi koma/kutip/baris-baru, jadi file hasil export bisa gagal di-import:
+ *   "Shinta Dewi | Marketer LM Antam, UBS",628983344722,,,...
+ * split → 10 kolom (bukan 9) → gender terbaca "628983344722" sebagai
+ * birth_date → "Format tanggal lahir tidak valid" → error ke-10 → break.
+ * Hasil: import berhenti di 573 dari 5148 baris.
+ *
+ * Parser ini: kutip di awal field → kumpulkan sampai kutip penutup, "" = " .
+ */
+function parseCsvLine(line, delimiter = ',') {
+  const out = []
+  let cur = ''
+  let i = 0
+  let inQuotes = false
+  while (i < line.length) {
+    const ch = line[i]
+    if (inQuotes) {
+      if (ch === '"') {
+        if (line[i + 1] === '"') { cur += '"'; i += 2; continue }
+        inQuotes = false; i++; continue
+      }
+      cur += ch; i++; continue
+    }
+    if (ch === '"' && cur === '') { inQuotes = true; i++; continue }
+    if (ch === delimiter) { out.push(cur); cur = ''; i++; continue }
+    cur += ch; i++
+  }
+  out.push(cur)
+  return out
+}
+
+/**
+ * v4.6.32 — Parser CSV penuh (bukan per baris) untuk import kontak.
+ *
+ * Field yang dikutip boleh berisi newline (export csvEscape mengutip nilai
+ * berisi \n). Kalau file di-split per baris dulu (`csvText.split(/\r?\n/)`),
+ * satu record jadi terbelah dua → kolom bergeser → "Format tanggal lahir
+ * tidak valid" → error ke-10 → import berhenti di 573 dari 5148 baris.
+ * (Di file Mazaya: catatan kontak berisi baris baru → 1548 dari 5148 baris
+ * terlihat punya kolom != 9.)
+ *
+ * @returns {string[][]} array of records (masing-masing array of field)
+ */
+function parseCsvRecords(text, delimiter = ',') {
+  const records = []
+  let row = []
+  let cur = ''
+  let inQuotes = false
+  let i = 0
+  while (i < text.length) {
+    const ch = text[i]
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') { cur += '"'; i += 2; continue }
+        inQuotes = false; i++; continue
+      }
+      cur += ch; i++; continue
+    }
+    if (ch === '"' && cur === '') { inQuotes = true; i++; continue }
+    if (ch === delimiter) { row.push(cur); cur = ''; i++; continue }
+    if (ch === '\n') { row.push(cur); cur = ''; records.push(row); row = []; i++; continue }
+    if (ch === '\r') { i++; continue }
+    cur += ch; i++
+  }
+  // record terakhir (tanpa newline penutup)
+  if (cur.length > 0 || row.length > 0) { row.push(cur); records.push(row) }
+  // buang record yang benar-benar kosong (semua field kosong)
+  return records.filter((r) => r.some((f) => String(f).trim().length > 0))
+}
+
+// v4.6.35 — FIX audit r2: ambil record pertama secara RFC-aware DAN lewati
+// baris kosong / newline di awal file. Dulu file yang diawali "\n" membuat
+// deteksi header/delimiter membaca string kosong → 400 "CSV file is empty".
+function firstRecordRaw(text) {
+  let start = 0
+  while (start < text.length && (text[start] === '\n' || text[start] === '\r')) start++
+  let inQ = false
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i]
+    if (ch === '"') {
+      if (inQ && text[i + 1] === '"') { i++; continue }
+      inQ = !inQ
+    } else if (ch === '\n' && !inQ) {
+      return text.slice(start, i)
+    }
+  }
+  return text.slice(start)
+}
 
 function normalizePhone(raw) {
   if (!raw) return { normalized: '', valid: false, reason: 'Empty' }
@@ -554,6 +649,7 @@ router.get('/export', ...rt, async (req, res) => {
 
 // ─── POST /api/contacts/import — CSV upload ───────────────────────────
 router.post('/import', ...rt, csvUpload.single('file'), async (req, res) => {
+  let importJobRef = null
   try {
     if (!req.file) {
       return res.status(400).json({ error: 'No CSV file uploaded' })
@@ -565,23 +661,55 @@ router.post('/import', ...rt, csvUpload.single('file'), async (req, res) => {
     }
 
     const csvText = req.file.buffer.toString('utf-8')
-    const lines = csvText.split(/\r?\n/).filter((l) => l.trim().length > 0)
-    if (lines.length === 0) {
+
+    // v4.6.32 — parser CSV penuh (newline di dalam field ber-kutip).
+    // v4.6.34 — FIX audit: deteksi delimiter & header TIDAK LAGI split baris
+    // fisik lebih dulu. CSV tanpa header yang field pertamanya berisi newline
+    // dalam kutip tadinya terbaca sebagai baris terpotong (jumlah kolom salah /
+    // baris pertama salah dikira header karena kata "nama" di dalam catatan).
+    // Sekarang: ambil record pertama secara RFC-aware → hitung delimiter di
+    // luar kutip → parse penuh dengan delimiter itu.
+    const firstRaw = firstRecordRaw(csvText)
+    if (!firstRaw.trim()) {
       return res.status(400).json({ error: 'CSV file is empty' })
     }
+    let semi = 0
+    let comma = 0
+    {
+      let inQ = false
+      for (let i = 0; i < firstRaw.length; i++) {
+        const ch = firstRaw[i]
+        if (ch === '"') {
+          if (inQ && firstRaw[i + 1] === '"') { i++; continue }
+          inQ = !inQ
+        } else if (!inQ && ch === ';') semi++
+        else if (!inQ && ch === ',') comma++
+      }
+    }
+    const delimiter = semi > comma ? ';' : ','
 
-    const firstRaw = lines[0]
-    const semicolonCount = (firstRaw.match(/;/g) || []).length
-    const commaCount = (firstRaw.match(/,/g) || []).length
-    const delimiter = semicolonCount > commaCount ? ';' : ','
-
-    const firstLine = firstRaw.toLowerCase()
+    const records = parseCsvRecords(csvText, delimiter)
+    if (records.length === 0) {
+      return res.status(400).json({ error: 'CSV file is empty' })
+    }
+    // Header = record pertama hasil parser (bukan potongan baris fisik).
+    // v4.6.34 — data-row guard: baris data yang kebetulan memuat kata "nama"
+    // di kolom catatan TIDAK boleh dikira header (dulu ikut ter-skip).
+    const records0 = records[0].map((h) => String(h).trim().toLowerCase())
+    const firstLine = records0.join(delimiter)
+    const hasHeaderName = records0.some((h) =>
+      h === 'name' || h === 'phone' || h === 'nomor' || h === 'nama' ||
+      h === 'nama lengkap' || h === 'no hp' || h === 'no. hp' || h === 'nomor hp' ||
+      h === 'tanggal lahir' || h === 'birth_date' || h === 'birthdate')
+    const looksLikePhoneRow = records0.some((f) => /^[+]?[0-9][0-9\s\-().]{7,}$/.test(f) && f.replace(/\D/g, '').length >= 8)
     let startIdx = 0
     let headers = []
-    if (firstLine.includes('name') || firstLine.includes('phone') || firstLine.includes('nomor') || firstLine.includes('nama')) {
+    if (hasHeaderName || (!looksLikePhoneRow && (firstLine.includes('name') || firstLine.includes('phone') || firstLine.includes('nomor') || firstLine.includes('nama')))) {
       startIdx = 1
-      headers = firstRaw.split(delimiter).map((h) => h.trim().toLowerCase())
+      headers = records0
     }
+    // v4.6.32 — baris data = record CSV (bukan baris teks)
+    const lines = records // array of array of field (record CSV penuh)
 
     const colIndex = (names) => {
       for (const name of names) {
@@ -605,6 +733,37 @@ router.post('/import', ...rt, csvUpload.single('file'), async (req, res) => {
     const total = lines.length - startIdx
     const seenPhones = new Set()
 
+    // v4.6.28 — job tracker: progress bar untuk import kontak
+    const job = importJob.createJob({
+      tenantId: req.tenantId,
+      userId: req.user?.id || null,
+      kind: 'contacts',
+      totalChats: total,
+      totalMessages: 0,
+    })
+    importJobRef = job
+    const emitProgress = (snap) => broadcast.emitToTenant(req.tenantId, 'import_progress', snap)
+    emitProgress(importJob.snapshot(job))
+    let _lastEmit = 0
+    let _rowsDone = 0
+    // v4.6.28 — progress per baris (throttle 500ms), dipanggil juga di jalur skip
+    const progressRow = (rowsDone) => {
+      const t = Date.now()
+      if (t - _lastEmit >= 500) {
+        _lastEmit = t
+        emitProgress({
+          ...importJob.snapshot(job),
+          doneChats: rowsDone,
+          totalChats: total,
+          percent: total ? Math.min(100, Math.round((rowsDone / total) * 100)) : 0,
+          chatsCreated: created,
+          messagesAdded: updated,
+          messagesSkipped: skipped,
+          errors: errors.length,
+        })
+      }
+    }
+
     // v3.4 — kuota kontak: hitung NEW rows yang akan dibuat vs sisa kuota SEBELUM commit
     // (dedup: baris baru = nama/phone valid, belum ada di DB, belum duplikat dalam CSV)
     const quota = await plans.checkContactQuota(req.tenantId)
@@ -615,28 +774,37 @@ router.post('/import', ...rt, csvUpload.single('file'), async (req, res) => {
           .filter(Boolean)
       )
       let newCount = 0
+      // v4.6.31 — FIX: loop pra-hitung kuota memakai Set SENDIRI.
+      // Sebelumnya ia memakai `seenPhones` yang juga dipakai loop import di bawah
+      // → setiap phone masuk ke seenPhones di sini, lalu loop import menganggap
+      // SEMUA baris sebagai "Duplikat nomor dalam file" → created=0, break setelah
+      // 10 error, progress 0% lalu lonceng bilang 100% (selesai).
+      const countedPhones = new Set()
       for (let i = startIdx; i < lines.length; i++) {
-        const cols = lines[i].split(delimiter).map((c) => c.trim().replace(/^"(.*)"$/, '$1'))
+        const cols = lines[i].map((c) => String(c).trim())
         const name = nameCol >= 0 ? (cols[nameCol] || '') : ''
         const phoneRaw = phoneCol >= 0 ? (cols[phoneCol] || '') : ''
         const phoneNorm = normalizePhone(phoneRaw)
         const phone = phoneNorm.valid ? phoneNorm.normalized : null
         if (!name && !phone) continue
-        if (phone && (seenPhones.has(phone) || existingPhones.has(phone))) continue
-        if (phone) seenPhones.add(phone)
+        if (phone && (countedPhones.has(phone) || existingPhones.has(phone))) continue
+        if (phone) countedPhones.add(phone)
         newCount++
       }
       if (quota.count + newCount > quota.max) {
         const sisa = Math.max(0, quota.max - quota.count)
-        return res.status(403).json({
-          error: `Kuota kontak tidak cukup: import ini butuh ${Number(newCount).toLocaleString('id-ID')} kontak baru, sisa kuota ${Number(sisa).toLocaleString('id-ID')} (${Number(quota.count).toLocaleString('id-ID')}/${Number(quota.max).toLocaleString('id-ID')}). Hubungi admin platform untuk upgrade paket.`,
-        })
+        const quotaMsg = `Kuota kontak tidak cukup: import ini butuh ${Number(newCount).toLocaleString('id-ID')} kontak baru, sisa kuota ${Number(sisa).toLocaleString('id-ID')} (${Number(quota.count).toLocaleString('id-ID')}/${Number(quota.max).toLocaleString('id-ID')}). Hubungi admin platform untuk upgrade paket.`
+        // v4.6.34 — job yang sudah dibuat harus DITUTUP gagal; dulu 403
+        // meninggalkan job 'running' selamanya (panel progres & lonceng nyangkut).
+        importJob.failJob(job.id, quotaMsg)
+        emitProgress({ ...importJob.snapshot(job), status: 'failed', errorMessage: quotaMsg })
+        return res.status(403).json({ error: quotaMsg })
       }
     }
 
     for (let i = startIdx; i < lines.length; i++) {
       const lineNo = i + 1
-      const cols = lines[i].split(delimiter).map((c) => c.trim().replace(/^"(.*)"$/, '$1'))
+      const cols = lines[i].map((c) => String(c).trim())
       const name = nameCol >= 0 ? (cols[nameCol] || '') : ''
       const phoneRaw = phoneCol >= 0 ? (cols[phoneCol] || '') : ''
       const phoneNorm = normalizePhone(phoneRaw)
@@ -644,6 +812,7 @@ router.post('/import', ...rt, csvUpload.single('file'), async (req, res) => {
 
       if (!name && !phone) {
         skipped++
+        progressRow(i - startIdx + 1)
         continue
       }
 
@@ -652,6 +821,7 @@ router.post('/import', ...rt, csvUpload.single('file'), async (req, res) => {
         skipped++
         errors.push({ line: lineNo, message: `Duplikat nomor dalam file: ${phoneRaw}` })
         if (errors.length >= 10) break
+        progressRow(i - startIdx + 1)
         continue
       }
       if (phone) seenPhones.add(phone)
@@ -663,6 +833,7 @@ router.post('/import', ...rt, csvUpload.single('file'), async (req, res) => {
         errors.push({ line: lineNo, message: `Format tanggal lahir tidak valid: ${birthInput}` })
         skipped++
         if (errors.length >= 10) break
+        progressRow(i - startIdx + 1)
         continue
       }
 
@@ -672,6 +843,7 @@ router.post('/import', ...rt, csvUpload.single('file'), async (req, res) => {
         errors.push({ line: lineNo, message: `Gender tidak valid: ${genderInput}` })
         skipped++
         if (errors.length >= 10) break
+        progressRow(i - startIdx + 1)
         continue
       }
 
@@ -694,6 +866,7 @@ router.post('/import', ...rt, csvUpload.single('file'), async (req, res) => {
           await prisma.contact.update({ where: { id: existing.id }, data })
           updated++
         }
+        progressRow(i - startIdx + 1)
         continue
       }
 
@@ -718,11 +891,28 @@ router.post('/import', ...rt, csvUpload.single('file'), async (req, res) => {
         },
       })
       created++
+      progressRow(i - startIdx + 1)
     }
 
-    res.json({ created, updated, skipped, total, errors })
+    // v4.6.28 — job selesai
+    importJob.finishJob(job.id, {})
+    emitProgress({ ...importJob.snapshot(job), status: 'done', percent: 100, doneChats: total, totalChats: total,
+      chatsCreated: created, messagesAdded: updated, messagesSkipped: skipped, errors: errors.length })
+
+    res.json({ created, updated, skipped, total, errors, jobId: job.id })
   } catch (e) {
     console.error('Import contacts error:', e)
+    // v4.6.34 — jangan tinggalkan job 'running' kalau import meledak di tengah.
+    if (importJobRef) {
+      try {
+        importJob.failJob(importJobRef.id, e.message)
+        broadcast.emitToTenant(req.tenantId, 'import_progress', {
+          ...importJob.snapshot(importJobRef),
+          status: 'failed',
+          errorMessage: String(e.message || 'Gagal').slice(0, 500),
+        })
+      } catch (_) {}
+    }
     res.status(500).json({ error: 'Internal server error' })
   }
 })
@@ -930,4 +1120,4 @@ router.post('/:id/open', ...rt, async (req, res) => {
   }
 })
 
-module.exports = { router, normalizePhone }
+module.exports = { router, normalizePhone, _firstRecordRaw: firstRecordRaw }

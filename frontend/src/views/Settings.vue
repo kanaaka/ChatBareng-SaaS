@@ -148,13 +148,25 @@
       </div>
 
       <!-- Logout (v0.2.7 — sebelumnya cuma di header desktop, mobile gak punya tombol logout) -->
-      <div class="m3-card p-6">
+      <div class="m3-card p-6 space-y-2">
         <button
           @click="handleLogout"
           class="w-full px-4 py-2.5 bg-red-50 text-red-600 border border-red-200 rounded-lg text-sm font-medium hover:bg-red-100 active:bg-red-200"
         >
-          🚪 Logout
+          🚪 Logout (device ini)
         </button>
+        <!-- v4.6.29 — logout semua device (tokenVersion naik) -->
+        <button
+          @click="handleLogoutAll"
+          class="w-full px-4 py-2.5 bg-amber-50 text-amber-700 border border-amber-200 rounded-lg text-sm font-medium hover:bg-amber-100 active:bg-amber-200"
+        >
+          🚪🚪 Logout semua device
+        </button>
+        <p class="text-xs text-gray-500">
+          <strong>Logout</strong> hanya mematikan sesi di browser ini.
+          <strong>Logout semua device</strong> mematikan sesi di semua perangkat yang login dengan akun ini
+          (berguna kalau ada perangkat hilang).
+        </p>
       </div>
     </div>
   </PageShell>
@@ -286,6 +298,19 @@ async function changePassword() {
 }
 
 function handleLogout() {
+  // v4.6.29 — revoke token di server (jti) sebelum bersihkan local
+  axios.post(`${API}/api/auth/logout`).catch(() => {})
+  auth.logout()
+  window.location.href = '/login'
+}
+
+async function handleLogoutAll() {
+  // v4.6.29 — naikkan tokenVersion → semua device keluar
+  try {
+    await axios.post(`${API}/api/auth/logout-all`)
+  } catch (e) {
+    // tetap logout lokal walau request gagal
+  }
   auth.logout()
   window.location.href = '/login'
 }

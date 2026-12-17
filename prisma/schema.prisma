@@ -73,6 +73,8 @@ model User {
   createdAt         DateTime           @default(now())
   lastLogin         DateTime?
   status            String             @default("active")
+  // v4.6.29 — token revocation: naikkan angka ini = semua token lama user ditolak
+  tokenVersion      Int                @default(0)
   lastSeenAt        DateTime? // v0.5.0 — presence: kapan user terakhir offline (additive)
   messages          Message[]
   assignments       Chat[]             @relation("assignments")

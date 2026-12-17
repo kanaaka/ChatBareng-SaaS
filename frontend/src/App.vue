@@ -9,6 +9,7 @@ import { onMounted, onUnmounted } from 'vue'
 import { useAuthStore } from './stores/auth'
 import { useSocketStore } from './stores/socket'
 import { useAnnouncementsStore } from './stores/announcements'
+import { useImportJobStore } from './stores/importJob'
 import { useToastStore } from './stores/toast'
 import ToastStack from './components/ToastStack.vue'
 import ConfirmDialog from './components/ConfirmDialog.vue'
@@ -85,6 +86,10 @@ onMounted(() => {
       const announcements = useAnnouncementsStore()
       announcements.initSockets()
       announcements.fetchAll()
+      // v4.6.28 — progress import global (bertahan lintas halaman + lonceng)
+      const importJob = useImportJobStore()
+      importJob.initSockets()
+      importJob.fetchJobs()
     })
   } else {
     // v3.1 — tanpa sesi: pastikan tidak ada style tema tenant nyangkut (logout di

@@ -3,15 +3,17 @@ const router = express.Router()
 const multer = require('multer')
 const path = require('path')
 const config = require('../config')
-const { requireAuth, verifyToken, resolveTenant } = require('../auth')
+const { requireAuth, verifyToken, verifyTokenFull, resolveTenant } = require('../auth')
 
 // v3.0 — Isolasi tenant: media milik chat tenant. Flexible auth (header/query token)
 // → tenant resolve soft; upload = tenant dari JWT.
-function requireMediaAuth(req, res, next) {
+async function requireMediaAuth(req, res, next) {
   // reuse flexible auth lalu resolveTenant
+  // v4.6.34 — verifyTokenFull: token yang sudah logout / logout-all ditolak
+  // (dulu sync verifyToken → jti blacklist & tokenVersion tidak dicek di sini).
   const header = req.headers.authorization
-  const tryDecode = (token) => {
-    const decoded = verifyToken(token)
+  const tryDecode = async (token) => {
+    const decoded = await verifyTokenFull(token)
     if (decoded) {
       req.user = decoded
       resolveTenant(req, res, () => next())
@@ -20,11 +22,11 @@ function requireMediaAuth(req, res, next) {
     return false
   }
   if (header && header.startsWith('Bearer ')) {
-    if (tryDecode(header.slice(7))) return
+    if (await tryDecode(header.slice(7))) return
   }
   const queryToken = req.query.token
   if (queryToken) {
-    if (tryDecode(queryToken)) return
+    if (await tryDecode(queryToken)) return
   }
   return res.status(401).json({ error: 'No valid token provided' })
 }

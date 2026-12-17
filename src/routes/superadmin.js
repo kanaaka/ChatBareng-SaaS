@@ -457,6 +457,12 @@ router.post(
       if (!tenant) return res.status(404).json({ error: 'Tenant not found' })
 
       const username = req.body.username.trim()
+      // v4.6.29 — password policy (paritas desain-app)
+      const { validatePassword } = require('../services/passwordPolicy')
+      const policyErrors = validatePassword(req.body.password, username)
+      if (policyErrors.length > 0) {
+        return res.status(400).json({ error: policyErrors[0], errors: policyErrors })
+      }
       // v3.4.1 — unik GLOBAL + case-insensitive lintas tenant (paritas users.js POST)
       const conflict = await usernameGuard.findConflict(username)
       if (conflict) {
@@ -1441,12 +1447,20 @@ router.post('/impersonate/:tenantId', ...sa, async (req, res) => {
     if (!tenant) return res.status(404).json({ error: 'Tenant not found' })
 
     // Token pendek ber-peran admin tenant — TIDAK menyimpan password siapa pun.
+    // v4.6.35 — FIX audit r2: sertakan tokenVersion superadmin saat ini. Tanpa
+    // field ini verifyTokenFull menganggap versi 0 sehingga token impersonasi
+    // langsung ditolak begitu superadmin pernah logout-all / ganti password.
+    const saRow = await prisma.user.findUnique({
+      where: { id: req.user.id },
+      select: { tokenVersion: true },
+    })
     const token = signShortToken({
       id: req.user.id,
       username: req.user.username,
       role: 'admin',
       tenantId,
       impersonatedBy: req.user.username,
+      tokenVersion: saRow?.tokenVersion ?? 0,
     })
     await saAudit.audit(req.user, 'impersonate', tenant.id, tenant.name, { expiresIn: '30m' })
     res.json({ token, tenant: { id: tenant.id, name: tenant.name }, expiresIn: '30m' })

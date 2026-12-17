@@ -1,18 +1,34 @@
 const broadcast = require('./broadcast')
 const presence = require('./presence')
-const { verifyToken } = require('../auth')
+const { verifyTokenFull } = require('../auth')
 
 function setupHandlers(io) {
+  // v4.6.35 — FIX audit r2: verifikasi token pindah ke middleware io.use()
+  // supaya listener 'join_chat'/'typing'/'disconnect' terpasang SINKRON saat
+  // 'connection'. Sebelumnya `async (socket)` meng-await verifyTokenFull
+  // (DB saat cache tokenVersion miss) sebelum listener terpasang → event klien
+  // yang dikirim tepat setelah connect bisa hilang.
+  io.use(async (socket, next) => {
+    try {
+      const handshakeToken =
+        socket.handshake?.auth?.token ||
+        (socket.handshake?.headers?.authorization || '').replace(/^Bearer\s+/i, '')
+      // v4.6.34 — verifyTokenFull (jti + tokenVersion): token yang sudah
+      // di-logout-all / user yang di-reset password tidak boleh membuka socket.
+      socket.data.authUser = handshakeToken ? await verifyTokenFull(handshakeToken) : null
+    } catch {
+      socket.data.authUser = null
+    }
+    next()
+  })
+
   io.on('connection', (socket) => {
     // ─── Presence + room tenant ─────────────────────────────────────
     // Frontend mengirim JWT via handshake auth (`io({ auth: { token } })`).
     // v3.0: setiap koneksi user tenant join room `tenant:<tenantId>` — SEMUA
     // broadcast tenant-scoped hanya sampai ke room tsb. super_admin TIDAK masuk
     // room tenant kecuali impersonasi eksplisit (handshake auth.tenant).
-    const handshakeToken =
-      socket.handshake?.auth?.token ||
-      (socket.handshake?.headers?.authorization || '').replace(/^Bearer\s+/i, '')
-    const authUser = handshakeToken ? verifyToken(handshakeToken) : null
+    const authUser = socket.data?.authUser || null
 
     let tenantId = null
     if (authUser && authUser.id) {

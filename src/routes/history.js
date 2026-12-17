@@ -18,6 +18,8 @@ const queue = require('../socket/queue')
 // v4.6.4-log (spec docs/spec-log-coverage-upgrade.md §B6) — breadcrumbs IMPORT-DONE/
 // IMPORT-FAIL (best-effort; flood guard logInfo tetap jalan di service).
 const sysLog = require('../services/systemLog')
+// v4.6.28 — job tracker in-memory (progress bar + minimize to background)
+const importJob = require('../services/importJob')
 const { decryptTextSafe } = require('../services/textCrypto')
 const {
   HISTORY_FORMAT,
@@ -118,6 +120,32 @@ function chatInRange(chat, range) {
 }
 
 // ─── Routes ──────────────────────────────────────────────────────────────
+
+// v4.6.28 — GET /api/history/import/jobs — daftar job import tenant ini
+// (untuk restore progress bar setelah reload / socket putus / minimize)
+router.get('/import/jobs', ...rt, async (req, res) => {
+  try {
+    const jobs = importJob.listJobs(req.tenantId).map((j) => importJob.snapshot(j))
+    res.json({ jobs })
+  } catch (e) {
+    console.error('List import jobs error:', e)
+    res.status(500).json({ error: 'Internal server error' })
+  }
+})
+
+// v4.6.28 — GET /api/history/import/jobs/:id — status satu job (poll fallback)
+router.get('/import/jobs/:id', ...rt, async (req, res) => {
+  try {
+    const job = importJob.getJob(req.params.id)
+    if (!job || job.tenantId !== req.tenantId) {
+      return res.status(404).json({ error: 'Job tidak ditemukan' })
+    }
+    res.json(importJob.snapshot(job))
+  } catch (e) {
+    console.error('Get import job error:', e)
+    res.status(500).json({ error: 'Internal server error' })
+  }
+})
 
 // GET /api/history/export — file JSON backup lengkap (admin)
 router.get('/export', ...rt, featHistoryExportGate, async (req, res) => {
@@ -272,29 +300,101 @@ router.post(
         }
       }
 
-      const result = await runHistoryImport(prisma, data, userMap, dryRun, req.tenantId)
+      // v4.6.28 — progress bar + minimize-to-background.
+      // Job tracker in-memory: tiap chat selesai → emit `import_progress`
+      // (tenant-scoped) supaya UI bisa menampilkan progress bar real-time,
+      // walau klien sudah minimize ke lonceng / reload halaman.
+      const totalChats = Array.isArray(data.chats) ? data.chats.length : 0
+      const totalMessages = (data.chats || []).reduce(
+        (n, c) => n + (Array.isArray(c?.messages) ? c.messages.length : 0),
+        0
+      )
+      const job = importJob.createJob({
+        tenantId: req.tenantId,
+        userId: req.user?.id || null,
+        kind: 'history',
+        totalChats,
+        totalMessages,
+      })
+      const emitProgress = (snap) => {
+        broadcast.emitToTenant(req.tenantId, 'import_progress', snap)
+      }
+      emitProgress(importJob.snapshot(job))
 
-      // v4.6.4-log §B6 — breadcrumbs IMPORT-DONE: file asli TIDAK disimpan di log
-      // (privacy) — hanya jumlah rows/chats + dryRun + error internal bila ada.
-      try {
-        sysLog.logInfo(
-          `IMPORT-DONE file=backup.json rows=${result.messagesAdded} chats=${result.chatsCreated + result.chatsMerged} dryRun=${dryRun}${result.errors.length ? ` internalErrors=${result.errors.length}` : ''} tenant=${req.tenantId}`,
-          { module: 'chat', tenantId: req.tenantId, meta: { rows: result.messagesAdded, chats: result.chatsCreated + result.chatsMerged, dryRun } },
-        )
-      } catch { /* best-effort */ }
+      // v4.6.28 — mode ?async=1: balas jobId SEKARANG, jalankan import di
+      // latar belakang. Ini yang mencegah 504/"import gagal" saat import
+      // besar (5.800 chat / 38 rb pesan butuh menit-an). Klien memantau
+      // lewat socket `import_progress` atau GET /api/history/import/jobs/:id.
+      // Tanpa ?async=1: perilaku lama (tunggu selesai, balas result).
+      const isAsync = ['1', 'true', 'yes'].includes(String(req.query.async || '').toLowerCase())
 
-      // Emit sekali di akhir — JANGAN per-message (anti-spam client)
-      if (!dryRun && (result.chatsCreated > 0 || result.messagesAdded > 0)) {
-        broadcast.emitToTenant(req.tenantId, 'history_imported', {
-          chatsCreated: result.chatsCreated,
-          messagesAdded: result.messagesAdded,
-          chatsRestoredState: result.chatsRestoredState,
-        })
-        // v0.6.3 — shell revival mengubah assignment/status → antrean bisa berubah
-        await queue.emitQueueUpdate(req.tenantId)
+      const runImportAsync = async () => {
+        try {
+          const result = dryRun
+            ? await runHistoryImport(prisma, data, userMap, true, req.tenantId)
+            : await runHistoryImport(prisma, data, userMap, false, req.tenantId, (info) => {
+                importJob.advanceChat(job.id, 1)
+                importJob.addMessages(
+                  job.id,
+                  Math.max(0, info.result.messagesAdded - job.messagesAdded),
+                  Math.max(0, info.result.messagesSkipped - job.messagesSkipped)
+                )
+                // Emit tiap chat (throttle 500ms supaya tidak spam socket);
+                // paksa emit saat chat terakhir supaya bar mencapai 100%.
+                const t = Date.now()
+                if (!job._lastEmit || t - job._lastEmit >= 500 || info.done >= info.total) {
+                  job._lastEmit = t
+                  emitProgress(importJob.snapshot(job))
+                }
+              })
+          job._lastEmit = undefined
+          importJob.finishJob(job.id, result)
+          emitProgress(importJob.snapshot(job))
+
+          // v4.6.4-log §B6 — breadcrumbs IMPORT-DONE (file asli TIDAK disimpan di log)
+          try {
+            sysLog.logInfo(
+              `IMPORT-DONE file=backup.json rows=${result.messagesAdded} chats=${result.chatsCreated + result.chatsMerged} dryRun=${dryRun}${result.errors.length ? ` internalErrors=${result.errors.length}` : ''} tenant=${req.tenantId}`,
+              { module: 'chat', tenantId: req.tenantId, meta: { rows: result.messagesAdded, chats: result.chatsCreated + result.chatsMerged, dryRun } },
+            )
+          } catch { /* best-effort */ }
+
+          // Emit sekali di akhir — JANGAN per-message (anti-spam client)
+          if (!dryRun && (result.chatsCreated > 0 || result.messagesAdded > 0)) {
+            broadcast.emitToTenant(req.tenantId, 'history_imported', {
+              chatsCreated: result.chatsCreated,
+              messagesAdded: result.messagesAdded,
+              chatsRestoredState: result.chatsRestoredState,
+            })
+            // v0.6.3 — shell revival mengubah assignment/status → antrean bisa berubah
+            await queue.emitQueueUpdate(req.tenantId)
+          }
+          return result
+        } catch (e) {
+          // Job gagal — catat di tracker (klien bisa lihat via jobs/:id) + log
+          importJob.failJob(job.id, e.message)
+          emitProgress(importJob.snapshot(job))
+          try {
+            sysLog.logWarn(`IMPORT-FAIL tenant=${req.tenantId} reason=${e.message || 'unknown'}`, {
+              module: 'chat', tenantId: req.tenantId, err: e,
+            })
+          } catch { /* best-effort */ }
+          console.error('History import error:', e)
+          throw e
+        }
       }
 
-      res.json(result)
+      if (isAsync) {
+        // Balas cepat — import lanjut di latar belakang (fire-and-forget).
+        runImportAsync().catch(() => { /* sudah di-log di dalam */ })
+        return res.json({ jobId: job.id, async: true, totalChats, totalMessages })
+      }
+
+      const result = await runImportAsync()
+
+      // v4.6.28 — tambahkan jobId ke response (ADDITIVE, shape lama tetap).
+      // Klien lama yang tidak tahu jobId tetap jalan (field ekstra diabaikan).
+      res.json({ ...result, jobId: job.id })
     } catch (e) {
       // v4.6.4-log §B6 — breadcrumbs IMPORT-FAIL (SATU tempat di catch existing;
       // err.message tetap diteruskan ke stdout persis seperti sebelumnya)

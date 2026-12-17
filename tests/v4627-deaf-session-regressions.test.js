@@ -181,8 +181,14 @@ test('intip tidak dipasang dua kali (tidak menumpuk)', () => {
 })
 
 // ── 4. Versi ─────────────────────────────────────────────────────────
-test('version.json sudah di-bump ke v4.6.27', () => {
+test('version.json sudah di-bump ke v4.6.27 atau lebih baru', () => {
   const v = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'version.json'), 'utf8'))
-  assert.strictEqual(v.appVersion, 'v4.6.27',
-    'versi lama v4.6.23 membuat kita tidak bisa membedakan patch gagal vs belum terpasang')
+  // v4.6.28 — test ini dulu mengunci persis 'v4.6.27'; sekarang versi hanya
+  // boleh maju (regresi = versi mundur / tidak di-bump dari v4.6.23).
+  const num = (s) => {
+    const m = /^v4\.6\.(\d+)$/.exec(s || '')
+    return m ? Number(m[1]) : NaN
+  }
+  assert.ok(num(v.appVersion) >= 27,
+    `versi harus >= v4.6.27, dapat: ${v.appVersion}`)
 })

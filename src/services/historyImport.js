@@ -436,8 +436,12 @@ async function processChat(tx, tenantId, chatEntry, userMap, dryRun, result) {
  * @param {{ format: string, version: number, chats: Array }} data payload valid
  * @param {Map<string,number>} userMap username → userId
  * @param {boolean} dryRun
+ * @param {number} tenantId
+ * @param {(info: { done: number, total: number, result: object }) => void} [onProgress]
+ *        v4.6.28 — callback opsional per-chat selesai (dipakai progress bar).
+ *        Tidak mengubah perilaku engine: kalau tidak diberi, sama persis seperti dulu.
  */
-async function runHistoryImport(prisma, data, userMap, dryRun, tenantId) {
+async function runHistoryImport(prisma, data, userMap, dryRun, tenantId, onProgress) {
   const result = {
     dryRun,
     chatsCreated: 0,
@@ -450,6 +454,8 @@ async function runHistoryImport(prisma, data, userMap, dryRun, tenantId) {
   }
 
   // Transaksi PER-CHAT: 1 gagal → rollback chat itu saja, lanjut, catat error.
+  const totalChats = Array.isArray(data.chats) ? data.chats.length : 0
+  let doneChats = 0
   for (const chatEntry of data.chats) {
     try {
       await prisma.$transaction(
@@ -461,6 +467,14 @@ async function runHistoryImport(prisma, data, userMap, dryRun, tenantId) {
     } catch (e) {
       console.error('History import chat error:', e)
       result.errors.push({ chatId: chatEntry?.chatId ?? null, error: e.message || 'Gagal memproses chat' })
+    }
+    doneChats++
+    // v4.6.28 — progress per chat (opsional). Dibungkus try/catch supaya error
+    // callback tidak pernah membatalkan import (callback hanya pelapor).
+    if (typeof onProgress === 'function') {
+      try {
+        onProgress({ done: doneChats, total: totalChats, result })
+      } catch { /* abaikan error callback */ }
     }
   }
 

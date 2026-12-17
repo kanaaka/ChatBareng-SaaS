@@ -72,6 +72,13 @@ router.post('/', ...rt, requireAdmin, createUserValidation, async (req, res) => 
 
     const { username, password, role } = req.body
 
+    // v4.6.29 — password policy (paritas desain-app)
+    const { validatePassword } = require('../services/passwordPolicy')
+    const policyErrors = validatePassword(password, username)
+    if (policyErrors.length > 0) {
+      return res.status(400).json({ error: policyErrors[0], errors: policyErrors })
+    }
+
     // v3.4.1 — username unik GLOBAL lintas tenant + case-insensitive (request owner
     // 2026-09-22 18:50): username = kunci login satu ruang nama untuk SEMUA tenant.
     // DB @unique hanya case-sensitive → guard menambah CI-check + saran username.
@@ -122,17 +129,37 @@ router.put('/:id', ...rt, requireAdmin, updateUserValidation, async (req, res) =
     const data = {}
     if (role) data.role = role
     if (status) data.status = status
-    if (password) data.passwordHash = await hashPassword(password)
-    
+
     // v3 — target harus satu tenant (lintas tenant → 403); super_admin tidak bisa diubah dari sini
     const target = await prisma.user.findFirst({ where: { id, tenantId: req.tenantId, role: { not: 'super_admin' } } })
     if (!target) return res.status(403).json({ error: 'User tidak ditemukan di tenant ini' })
+
+    if (password) {
+      // v4.6.29 — password policy (paritas desain-app)
+      // v4.6.34 — FIX: pcocokkan dengan username TARGET dari DB (dulu req.body.username
+      // yang tidak dikirim pada reset admin → aturan "tak boleh memuat username" lolos).
+      const { validatePassword } = require('../services/passwordPolicy')
+      const policyErrors = validatePassword(password, target.username)
+      if (policyErrors.length > 0) {
+        return res.status(400).json({ error: policyErrors[0], errors: policyErrors })
+      }
+      data.passwordHash = await hashPassword(password)
+    }
+
+    // v4.6.34 — admin reset password / nonaktifkan user → cabut semua token user itu
+    // (tokenVersion naik). Tanpa ini sesi lama tetap hidup walau password diganti.
+    if (password || status === 'inactive') {
+      data.tokenVersion = { increment: 1 }
+    }
     const user = await prisma.user.update({
       where: { id },
       data,
       select: { id: true, username: true, role: true, status: true },
     })
-    
+    if (data.tokenVersion) {
+      try { require('../services/tokenRevocation').invalidateVersionCache(id) } catch {}
+    }
+
     res.json({ user })
   } catch (e) {
     console.error('Update user error:', e)
@@ -190,7 +217,11 @@ router.delete('/:id', ...rt, requireAdmin, async (req, res) => {
       prisma.backupLog.deleteMany({ where: { userId: id } }),
       prisma.user.delete({ where: { id } }),
     ])
-    
+
+    // v4.6.35 — FIX audit r2: buang cache tokenVersion user yang dihapus.
+    // Tanpa ini tokenVersion user terhapus tetap di cache sampai TTL (5 dtk).
+    try { require('../services/tokenRevocation').invalidateVersionCache(id) } catch (_) {}
+
     res.json({ ok: true, deleted: { id: user.id, username: user.username } })
   } catch (e) {
     console.error('Delete user error:', e)

@@ -7,12 +7,13 @@ const router = express.Router()
 const path = require('path')
 const fs = require('fs')
 const prisma = require('../prisma')
-const { verifyToken, resolveTenant } = require('../auth')
+const { verifyToken, verifyTokenFull, resolveTenant } = require('../auth')
 
 // Auth flexible (sama persis pola tanganKanan.js) + resolveTenant utk super_admin ?tenant=
-function requireAuthFlexible(req, res, next) {
-  const tryDecode = (token) => {
-    const decoded = verifyToken(token)
+async function requireAuthFlexible(req, res, next) {
+  // v4.6.34 — verifyTokenFull (revocation ikut dicek untuk logo via ?token=)
+  const tryDecode = async (token) => {
+    const decoded = await verifyTokenFull(token)
     if (decoded) {
       req.user = decoded
       resolveTenant(req, res, () => next())
@@ -22,11 +23,11 @@ function requireAuthFlexible(req, res, next) {
   }
   const header = req.headers.authorization
   if (header && header.startsWith('Bearer ')) {
-    if (tryDecode(header.slice(7))) return
+    if (await tryDecode(header.slice(7))) return
   }
   const queryToken = req.query.token
   if (queryToken) {
-    if (tryDecode(queryToken)) return
+    if (await tryDecode(queryToken)) return
   }
   return res.status(401).json({ error: 'No valid token provided' })
 }

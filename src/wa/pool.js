@@ -31,6 +31,7 @@ const {
   downloadMediaMessage,
   USyncQuery,
   USyncUser,
+  buildAckStanza,
 } = require('@whiskeysockets/baileys')
 const { Boom } = require('@hapi/boom')
 
@@ -638,6 +639,47 @@ async function connectTenant(tenantId, opts = {}) {
   st.connectionState = 'connecting'
   broadcastWaStatus(st)
   log(tid, slot, `Socket dibuat (attempt reconnect: ${st.reconnectAttempts})`)
+
+  // ═══ v4.6.30 — ACK <status> STANZA (fix akar masalah tuli tiap ~50 menit) ═══
+  //
+  // Bug Baileys (WhiskeySockets/Baileys#2858, fixed in v7.0.1 by #2958):
+  // WhatsApp sekarang mengirim update status (story) kontak sebagai stanza
+  // TOP-LEVEL <status> — bukan lagi <message from="status@broadcast">.
+  // Baileys 7.0.0-rc14 cuma mendaftarkan handler untuk message, call, receipt,
+  // notification, ack,class:message. Stanza <status> TIDAK PERNAH di-ACK.
+  //
+  // ~50 menit kemudian server menutup stream dan menyebut ack yang tidak pernah
+  // diterima: stream:error { ack class="status" type="media" id=... }. Itu
+  // dipetakan ke statusCode 500 (badSession) karena 'ack' tidak ada di CODE_MAP.
+  // Saat reconnect server mengirim ulang <status> yang sama (offline) — tidak
+  // di-ACK lagi — dan siklus 50 menit berulang tanpa henti.
+  //
+  // Akibat lanjutan (hugoBalboni, issue yang sama): antrean offline yang belum
+  // di-ack menumpuk. Setelah >100 tertunda, server hanya mengirim batch 100 dan
+  // pesan masuk BERHENTI sama sekali walau socket tetap open — persis "tuli".
+  //
+  // Perbaikan: pasang handler CB:status pada ws, balas ack untuk stanza itu.
+  // Ini persis fix PR #2958 (dan tulir/whatsmeow a2381054). Tanpa mengubah
+  // Baileys: ws adalah EventEmitter, dan CB:status di-emit oleh socket.js
+  // (`ws.emit('CB:' + l0, frame)`) untuk setiap frame yang tidak ditangani.
+  try {
+    if (sock.ws && typeof sock.ws.on === 'function' && typeof buildAckStanza === 'function') {
+      sock.ws.on('CB:status', async (node) => {
+        try {
+          const meId = sock.user?.id ? String(sock.user.id) : null
+          const stanza = buildAckStanza(node, undefined, meId)
+          await sock.sendNode(stanza)
+          log(tid, slot, `ack <status> id=${node?.attrs?.id || '?'} type=${node?.attrs?.type || '?'}`)
+        } catch (e) {
+          logErr(tid, slot, 'ack <status> gagal:', e.message)
+        }
+      })
+    } else {
+      logErr(tid, slot, '[v4.6.30] sock.ws/buildAckStanza tidak tersedia — ack <status> TIDAK terpasang')
+    }
+  } catch (e) {
+    logErr(tid, slot, '[v4.6.30] pasang ack <status> gagal:', e.message)
+  }
 
   // ── connection.update ────────────────────────────────────────────
   sock.ev.on('connection.update', async (update) => {
