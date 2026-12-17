@@ -1,9 +1,39 @@
-# v4.6.28–v4.6.35 — Import async + progress, hardening keamanan, ack `<status>` (akar tuli ~50 menit), CSV RFC4180, tab Resolved kedip, penutupan celah revokasi token + follow-up audit r2 — 2026-12-16/17
+# v4.6.28–v4.6.36 — Import async + progress, hardening keamanan, ack `<status>` (akar tuli ~50 menit), CSV RFC4180, tab Resolved kedip, revokasi token, FIX waJid import (balasan tak terkirim) — 2026-12-16/17
+
 
 
 Rilis gabungan 7 patch line (v4.6.28 → v4.6.34) di atas `main` IT `v4.6.27`.
-`version.json` → `v4.6.35`. Skema: 1 kolom ADDITIVE (`User.tokenVersion`), aman lewat
+`version.json` → `v4.6.36`. Skema: 1 kolom ADDITIVE (`User.tokenVersion`), aman lewat
 `prisma migrate deploy` / prestart-migrate guard v2.
+
+## v4.6.36 — FIX: balasan ke chat hasil import tidak terkirim (waJid angka polos)
+
+Laporan Kanaka (tenant Mazaya): balasan teks/gambar/dokumen dari ChatBareng tidak
+sampai ke HP; setelah chat+kontak dihapus lalu chat baru jalan normal.
+
+**Akar masalah.** Import history dari server lama menyimpan `Chat.waJid` berupa
+angka polos (`"7458"`, `"8711"`) — id chat lama, tanpa domain. Saat membalas,
+`chats.js` mengirim `chat.waJid` mentah ke Baileys 7.0.0-rc14 → `jidDecode(jid)`
+mengembalikan `undefined` → throw `Cannot destructure property 'user' of
+'jidDecode(...)' as it is undefined` → pesan tersimpan `status='failed'`.
+
+**Skala.** tenant-2: 6.571/6.594 chat; tenant-1: 5.817/6.149 chat. Log hari ini:
+14× error jidDecode; 76 pesan `failed` tenant-2 (13 hari ini).
+
+**Perbaikan.**
+- `src/utils/chatJid.js` → `resolveChatJid(chat)`: waJid ber-domain → `phoneJid`
+  → `lidJid` → `contactPhone` (`62…` → `@s.whatsapp.net`, digit LID → `@lid`) →
+  fallback `<waJid>@s.whatsapp.net`.
+- Semua jalur kirim memakai helper: `chats.js` (reply teks + media + quoted),
+  `autoReply`, `csat`, `menuGateway`, `v0100Scheduler`, `receipts` (remoteJid),
+  `blast` (map chat→jid).
+- Import history: `waJid` diambil dari `chatEntry.waJid` (baru) → `chatEntry.chatId`
+  ber-`@` → `resolveChatJid(...)`; export history menyertakan `waJid` (additive).
+- Migrasi data: `scripts/fix-numeric-wajid.cjs` (dry-run default, `--apply`).
+  Dry-run di DB produksi: 12.355 layak diperbaiki, 33 dilewati (target sudah
+  terpakai chat lain), 0 tanpa target. Runtime tetap aman walau migrasi belum jalan.
+
+Test: `tests/v4636-numeric-wajid.test.js` (5 kasus) — total 63 pass.
 
 ## v4.6.35 — Follow-up audit r2 (impersonation token, CSV baris kosong, socket auth)
 

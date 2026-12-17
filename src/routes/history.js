@@ -184,6 +184,9 @@ router.get('/export', ...rt, featHistoryExportGate, async (req, res) => {
       users, // username + role saja — TANPA passwordHash
       chats: chats.filter((c) => chatInRange(c, range)).map((c) => ({
         chatId: c.id,
+        // v4.6.36 — ADDITIVE: sertakan waJid asli supaya roundtrip export→import
+        // tidak lagi menciptakan Chat.waJid angka polos (chatId Int).
+        waJid: c.waJid,
         contactPhone: c.contactPhone,
         contactName: c.contactName,
         phoneJid: c.phoneJid,

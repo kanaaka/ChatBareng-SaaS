@@ -67,7 +67,7 @@ async function runBlast(blastId) {
     const chatJidMap = new Map() // blastLog.id → waJid
     for (const log of blast.logs) {
       if (log.chatId != null && chatRows.has(log.chatId)) {
-        chatJidMap.set(log.id, chatRows.get(log.chatId).waJid)
+        chatJidMap.set(log.id, require('../utils/chatJid').resolveChatJid(chatRows.get(log.chatId)))
       }
     }
 
@@ -318,7 +318,7 @@ async function logChatIdsToRows(prisma, tenantId, chatIds) {
   if (!ids.length) return map
   const rows = await prisma.chat.findMany({
     where: { tenantId, id: { in: ids } },
-    select: { id: true, waJid: true },
+    select: { id: true, waJid: true, phoneJid: true, lidJid: true, contactPhone: true },
   })
   for (const r of rows) map.set(r.id, r)
   return map

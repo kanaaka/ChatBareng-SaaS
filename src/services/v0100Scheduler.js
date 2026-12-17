@@ -160,7 +160,7 @@ async function processScheduledMessages() {
   const due = await prisma.scheduledMessage.findMany({
     where: { status: 'pending', scheduledAt: { lte: now } },
     include: {
-      chat: { select: { waJid: true, tenantId: true, contactName: true, contactPhone: true, id: true, assignedToId: true, status: true } },
+      chat: { select: { waJid: true, phoneJid: true, lidJid: true, tenantId: true, contactName: true, contactPhone: true, id: true, assignedToId: true, status: true } },
       user: { select: { id: true, username: true } },
     },
     take: 100,
@@ -183,7 +183,7 @@ async function processScheduledMessages() {
       const tenantId = sm.chat?.tenantId || sm.tenantId
       const wa = require('../wa/pool')
       // v3.9 — via nomor asal chat (numberSlot; null = slot-0 compat)
-      await wa.sendMessageForTenant(tenantId, sm.chat?.waJid, finalText, { slot: Number(sm.chat?.numberSlot) || 0 })
+      await wa.sendMessageForTenant(tenantId, require('../utils/chatJid').resolveChatJid(sm.chat) || sm.chat?.waJid, finalText, { slot: Number(sm.chat?.numberSlot) || 0 })
 
       // v0.12.9 — implied read: pesan terjadwal menjawab pelanggan → receipt biru
       try {

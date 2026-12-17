@@ -6,6 +6,7 @@ const prisma = require('../prisma')
 const config = require('../config')
 const { requireAuth, requireTenant, requireAdmin } = require('../auth')
 const { replyValidation } = require('../utils/validation')
+const { resolveChatJid } = require('../utils/chatJid')
 const wa = require('../wa/pool')
 const broadcast = require('../socket/broadcast')
 const queue = require('../socket/queue')
@@ -1444,10 +1445,12 @@ router.post('/:id/reply', ...rt, replyValidation, async (req, res) => {
     // slot mati → GAGAL dgn pesan jelas, JANGAN fallback ke nomor lain (owner 18:24).
     // v3.9.14 — quoted WAMessage minimal dari target row → Baileys contextInfo.
     const replySlot = Number(chat.numberSlot) || 0
+    // v4.6.36 — JID kirim valid walau Chat.waJid masih angka polos (import lama)
+    const sendJid = resolveChatJid(chat)
     const quotedWaMessage = quoteTarget
       ? {
           key: {
-            remoteJid: chat.waJid,
+            remoteJid: sendJid || chat.waJid,
             fromMe: quoteTarget.direction === 'out',
             id: quoteTarget.waMessageId,
             ...(quoteTarget.participantJid ? { participant: quoteTarget.participantJid } : {}),
@@ -1456,7 +1459,7 @@ router.post('/:id/reply', ...rt, replyValidation, async (req, res) => {
         }
       : undefined
     let waSendError = null // v3.9 fix BUG-6: alasan gagal per-slot ke CS (bukan cuma di log)
-    const waResult = await wa.sendMessageForTenant(req.tenantId, chat.waJid, personalizedContent, { slot: replySlot, quoted: quotedWaMessage }).catch((err) => {
+    const waResult = await wa.sendMessageForTenant(req.tenantId, sendJid || chat.waJid, personalizedContent, { slot: replySlot, quoted: quotedWaMessage }).catch((err) => {
       console.error('[Chats] WA send error (non-fatal, tetap simpan):', err.message)
       waSendError = err.message
       return null
@@ -1607,10 +1610,12 @@ router.post('/:id/media', ...rt, upload.single('file'), async (req, res) => {
     let waResult
     let waMediaSendError = null // v3.9.2 — paritas BUG-6: alasan gagal per-slot ke CS
     const replySlotMedia = Number(chat.numberSlot) || 0
+    // v4.6.36 — JID kirim valid walau Chat.waJid masih angka polos (import lama)
+    const sendJidMedia = resolveChatJid(chat)
     try {
       waResult = await wa.sendMediaForTenant(
         req.tenantId,
-        chat.waJid,
+        sendJidMedia || chat.waJid,
         buffer,
         mediaType === 'application' ? 'document' : mediaType,
         mimetype,

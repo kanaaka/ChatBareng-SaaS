@@ -166,7 +166,7 @@ async function sendSurveyMessage(surveyId) {
     where: { id: survey.chatId, tenantId },
     // v0.12.1 — +assignedToId/status utk payload toast gate frontend
     // v3.9.2 K1-A — +numberSlot (cek connect slot yang benar)
-    select: { waJid: true, contactName: true, contactPhone: true, assignedToId: true, status: true, numberSlot: true },
+    select: { waJid: true, phoneJid: true, lidJid: true, contactName: true, contactPhone: true, assignedToId: true, status: true, numberSlot: true },
   })
   if (!chat) return 'no_phone'
   const phone = (chat.contactPhone || '').replace(/\D/g, '')
@@ -182,7 +182,7 @@ async function sendSurveyMessage(surveyId) {
 
   const finalText = personalizeText(cfg.message, chat.contactName)
   // v3.9 — via nomor asal chat (numberSlot; null = slot-0 compat)
-  await wa.sendMessageForTenant(tenantId, chat.waJid, finalText, { slot: Number(chat.numberSlot) || 0 })
+  await wa.sendMessageForTenant(tenantId, require('../utils/chatJid').resolveChatJid(chat) || chat.waJid, finalText, { slot: Number(chat.numberSlot) || 0 })
 
   // v0.12.9 — implied read: survey CSAT menjawab pelanggan → receipt biru
   try {

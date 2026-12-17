@@ -407,7 +407,7 @@ async function sendAutoText(chat, text, today, opts = {}) {
     // Kirim via pool per-tenant (v3 — sendMessage legacy global dihapus).
     // v3.9 — via nomor asal chat (numberSlot; null = slot-0 compat) — JANGAN fallback.
     const wa = require('../wa/pool')
-    await wa.sendMessageForTenant(tenantId, chat.waJid, finalText, { slot: Number(chat.numberSlot) || 0 })
+    await wa.sendMessageForTenant(tenantId, require('../utils/chatJid').resolveChatJid(chat) || chat.waJid, finalText, { slot: Number(chat.numberSlot) || 0 })
   } catch (sendErr) {
     // Send gagal → revert marker + log (tidak hang selamanya).
     // Null-kan hanya jika marker masih = today (klaim kita sendiri) —

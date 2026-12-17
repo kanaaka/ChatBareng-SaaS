@@ -28,7 +28,7 @@ async function markIncomingRead(tenantId, chatId, { limit = 50 } = {}) {
 
     const chat = await prisma.chat.findFirst({
       where: { id: cid, tenantId: tid },
-      select: { waJid: true },
+      select: { waJid: true, phoneJid: true, lidJid: true, contactPhone: true },
     })
     if (!chat) return { sent: 0 }
 
@@ -50,7 +50,7 @@ async function markIncomingRead(tenantId, chatId, { limit = 50 } = {}) {
     const sock = wa.getSocketForTenant(tid)
     if (!sock) return { sent: 0, offline: true }
 
-    const keys = msgs.map(m => ({ remoteJid: chat.waJid, id: m.waMessageId, fromMe: false }))
+    const keys = msgs.map(m => ({ remoteJid: require('../utils/chatJid').resolveChatJid(chat) || chat.waJid, id: m.waMessageId, fromMe: false }))
     await sock.sendReceipts(keys, 'read')
 
     // Idempotensi: tandai sudah di-receipt agar tidak dikirim ulang + sync UI agent

@@ -228,7 +228,20 @@ async function insertMessages(tx, tenantId, chatId, candidates, userMap) {
 // ─── Per-chat processor (dipanggil dalam transaksi) ──────────────────────
 
 async function processChat(tx, tenantId, chatEntry, userMap, dryRun, result) {
-  const waJid = chatEntry && chatEntry.chatId != null ? String(chatEntry.chatId) : ''
+  // v4.6.36 — FIX: waJid WAJIB ber-domain. File export v1 cuma membawa `chatId`
+  // (Int id Chat asal) sehingga import lama menyimpan Chat.waJid = angka polos
+  // ("7458") → semua pengiriman ke chat itu gagal (Baileys jidDecode(undefined)
+  // → "Cannot destructure property 'user'"). 6.571 chat tenant Mazaya kena.
+  // Urutan: waJid (baru, dari export v4.6.36) → chatId ber-@ → phoneJid →
+  // contactPhone (62xxx@s.whatsapp.net / digit LID → @lid) → terakhir numeric.
+  const { resolveChatJid } = require('../utils/chatJid')
+  const rawWaJid = chatEntry && chatEntry.waJid != null ? String(chatEntry.waJid) : ''
+  const rawChatId = chatEntry && chatEntry.chatId != null ? String(chatEntry.chatId) : ''
+  let waJid = ''
+  if (rawWaJid.includes('@')) waJid = rawWaJid
+  else if (rawChatId.includes('@')) waJid = rawChatId
+  else if (rawWaJid) waJid = resolveChatJid({ waJid: rawWaJid, phoneJid: chatEntry.phoneJid, contactPhone: chatEntry.contactPhone }) || rawWaJid
+  else if (rawChatId) waJid = resolveChatJid({ waJid: rawChatId, phoneJid: chatEntry.phoneJid, contactPhone: chatEntry.contactPhone }) || rawChatId
   if (!waJid) {
     result.errors.push({ chatId: chatEntry?.chatId ?? null, error: 'Entri chat tanpa chatId — dilewati' })
     return
