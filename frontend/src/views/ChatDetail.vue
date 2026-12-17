@@ -481,7 +481,13 @@
           @{{ msg.senderName }}
         </div>
         <!-- Media display -->
-        <div v-if="msg.mediaType === 'image'" class="mb-1 relative group">
+        <!-- v4.6.37 — media hasil import tanpa binary: tampilkan placeholder, jangan
+             memicu request /api/media yang pasti 404 (tanda dari API: mediaMissing). -->
+        <div v-if="msg.mediaMissing" class="mb-1 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-gray-100 text-gray-500 text-xs italic">
+          <span aria-hidden="true">🖼</span>
+          <span>Media tidak tersedia (tidak ikut saat import)</span>
+        </div>
+        <div v-else-if="msg.mediaType === 'image'" class="mb-1 relative group">
           <img :src="mediaUrl(msg)" alt="image"
             class="rounded-lg max-w-full w-[300px] h-auto cursor-pointer"
             @click="openLightbox(msg)" />

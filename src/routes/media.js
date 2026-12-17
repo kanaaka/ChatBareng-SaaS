@@ -2,6 +2,7 @@ const express = require('express')
 const router = express.Router()
 const multer = require('multer')
 const path = require('path')
+const fs = require('fs')
 const config = require('../config')
 const { requireAuth, verifyToken, verifyTokenFull, resolveTenant } = require('../auth')
 
@@ -30,7 +31,7 @@ async function requireMediaAuth(req, res, next) {
   }
   return res.status(401).json({ error: 'No valid token provided' })
 }
-const { saveMedia, loadMedia } = require('../wa/media')
+const { saveMedia, loadMedia, resolveMediaFilePath } = require('../wa/media')
 const prisma = require('../prisma')
 
 const upload = multer({
@@ -68,6 +69,17 @@ router.post('/upload', requireAuth, resolveTenant, upload.single('file'), async 
   }
 })
 
+
+// v4.6.37 — warn sekali per (messageId, tenant) utk media hilang (anti-flood SystemLog).
+const missingWarned = new Set()
+function warnMissingMediaOnce(messageId, tenantId) {
+  const key = `${tenantId}:${messageId}`
+  if (missingWarned.has(key)) return
+  missingWarned.add(key)
+  if (missingWarned.size > 5000) missingWarned.clear()
+  console.warn(`[Media] media hilang (404 media_expired) message=${messageId} tenant=${tenantId} — file tidak ada di disk`)
+}
+
 // GET /api/media/:messageId — serve decrypted media
 router.get('/:messageId', requireMediaAuth, async (req, res) => {
   try {
@@ -81,6 +93,24 @@ router.get('/:messageId', requireMediaAuth, async (req, res) => {
 
     if (!message || !message.mediaPath) {
       return res.status(404).json({ error: 'Media not found' })
+    }
+
+    // v4.6.37 — FIX: media hasil import lama tidak ikut binary (metadata saja) →
+    // dulu fs.readFileSync melempar ENOENT → 500 + stack trace tiap kali chat dibuka
+    // (SystemLog banjir). Sekarang: file dicek dulu → 404 ringan `media_expired`,
+    // satu baris warn (dedup per message id), tanpa stack.
+    if (message.mediaMissing) {
+      return res.status(404).json({ error: 'Media tidak tersedia (tidak ikut saat import)', code: 'MEDIA_EXPIRED' })
+    }
+    try {
+      const resolved = resolveMediaFilePath(message.mediaPath)
+      if (!resolved || !fs.existsSync(resolved)) {
+        warnMissingMediaOnce(messageId, tid)
+        return res.status(404).json({ error: 'Media tidak tersedia (tidak ikut saat import)', code: 'MEDIA_EXPIRED' })
+      }
+    } catch {
+      warnMissingMediaOnce(messageId, tid)
+      return res.status(404).json({ error: 'Media tidak tersedia', code: 'MEDIA_EXPIRED' })
     }
 
     // v0.1.21 — Isolasi: CS hanya boleh akses media chat yang bisa diaksesnya

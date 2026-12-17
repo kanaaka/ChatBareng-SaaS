@@ -215,6 +215,15 @@ async function insertMessages(tx, tenantId, chatId, candidates, userMap) {
     waMessageId: m.waMessageId == null ? null : String(m.waMessageId),
     purged: !!m.purged,
     mediaPath: m.mediaPath ? resolveMediaPath(String(m.mediaPath)) : null,
+    // v4.6.37 — tandai mediaMissing bila file hasil resolve tidak ada di disk
+    // (import hanya bawa metadata — binary tidak ikut). Cek murah sekali saat import.
+    mediaMissing: (() => {
+      if (!m.mediaPath) return false
+      try {
+        const rp = resolveMediaPath(String(m.mediaPath))
+        return !(rp && require('fs').existsSync(rp))
+      } catch { return true }
+    })(),
     mediaType: m.mediaType == null ? null : String(m.mediaType),
     mediaMime: m.mediaMime == null ? null : String(m.mediaMime),
     mediaSize: m.mediaSize == null ? null : intOrNull(m.mediaSize),

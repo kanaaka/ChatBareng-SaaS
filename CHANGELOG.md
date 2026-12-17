@@ -1,10 +1,33 @@
-# v4.6.28–v4.6.36 — Import async + progress, hardening keamanan, ack `<status>` (akar tuli ~50 menit), CSV RFC4180, tab Resolved kedip, revokasi token, FIX waJid import (balasan tak terkirim) — 2026-12-16/17
+# v4.6.28–v4.6.37 — Import async + progress, hardening keamanan, ack `<status>` (akar tuli ~50 menit), CSV RFC4180, tab Resolved kedip, revokasi token, FIX waJid import + media hilang 404 ringan — 2026-12-16/17
 
 
 
 Rilis gabungan 7 patch line (v4.6.28 → v4.6.34) di atas `main` IT `v4.6.27`.
-`version.json` → `v4.6.36`. Skema: 1 kolom ADDITIVE (`User.tokenVersion`), aman lewat
+`version.json` → `v4.6.37`. Skema: 1 kolom ADDITIVE (`User.tokenVersion`), aman lewat
 `prisma migrate deploy` / prestart-migrate guard v2.
+
+## v4.6.37 — Media hilang (import tanpa binary) → 404 ringan, bukan 500 (SystemLog banjir)
+
+Laporan: SystemLog penuh `Media serve error: Error: ENOENT` tiap kali chat lama dibuka.
+
+**Akar masalah.** Import history server lama hanya membawa metadata (`mediaPath`),
+binary media tidak ikut. 7.531 dari 7.709 baris `Message.mediaPath` menunjuk file
+yang tidak ada di `data/media/` (215 file = semua dari chat baru 15 Des+). Tiap
+`GET /api/media/:id` → `fs.readFileSync` melempar ENOENT → 500 + stack trace.
+
+**Perbaikan.**
+- `src/routes/media.js`: cek `resolveMediaFilePath` + `fs.existsSync` sebelum baca →
+  kalau tidak ada: **404** `{error:'Media tidak tersedia (tidak ikut saat import)', code:'MEDIA_EXPIRED'}`
+  + `console.warn` **sekali per message** (Set anti-flood), tanpa stack trace.
+- `prisma Message.mediaMissing Boolean @default(false)` (ADDITIVE kolom) — short-circuit
+  404 tanpa baca disk; FE render placeholder.
+- `scripts/mark-missing-media.cjs` (dry-run default, `--apply`) — backfill baris lama.
+- `src/services/historyImport.js`: import baru langsung menandai `mediaMissing` bila
+  file tidak ada.
+- FE `ChatDetail.vue`: placeholder "🖼 Media tidak tersedia (tidak ikut saat import)"
+  saat `msg.mediaMissing` — tidak memicu request `/api/media`.
+
+Test: `tests/v4637-media-missing.test.js` (5 kasus) — total 68 pass.
 
 ## v4.6.36 — FIX: balasan ke chat hasil import tidak terkirim (waJid angka polos)
 

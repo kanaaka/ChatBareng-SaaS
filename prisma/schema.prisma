@@ -306,6 +306,10 @@ model Message {
   direction            String
   content              String?
   mediaPath            String?
+  // v4.6.37 — ADDITIVE: true = mediaPath tercatat tapi filenya TIDAK ada di disk
+  // (media hasil import history server lama tidak ikut binary). Dipakai FE utk
+  // render placeholder & backend utk 404 ringan tanpa baca disk.
+  mediaMissing         Boolean           @default(false)
   mediaType            String?
   mediaMime            String?
   mediaSize            Int?
