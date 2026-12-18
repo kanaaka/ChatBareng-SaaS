@@ -88,6 +88,7 @@ model User {
   pushSubscriptions PushSubscription[]
   // v0.8.0 — Auto Backup Google Drive (additive)
   gdriveLink        GDriveLink?
+  relayGreetingConfig RelayGreetingConfig?
   backupLogs        BackupLog[]
   // v0.10.0 — Catatan Internal + Pesan Terjadwal (additive)
   chatNotes         ChatNote[]
@@ -148,6 +149,10 @@ model Chat {
   menuState             String?
   menuRequestedAt       DateTime?
   menuOptionId          Int?
+  // ═══ v4.6.39 — Sapaan Cabang (relay greeting) — ADDITIVE, default null ═══
+  // Diisi saat greeting cabang dikirim (auto-assign via Menu Gateway) → pengaman
+  // "satu chat = satu greeting". Tidak berbagi kuota dengan lastAutoGreetDate/lastAutoOutDate.
+  relayGreetedAt        DateTime?
   // ═══ v4.0.0 — CB-AI budget per chat (ADDITIVE kolom, spec §3/D5) ═══
   // aiReplyCount: jumlah balasan AI (jawaban + fallback) dalam jendela 24 jam sejak
   // lastAiReplyAt; window ≥24h → counter direset 0 sebelum increment (budget segar).
@@ -635,6 +640,34 @@ model AutoReplyConfig {
   updatedById         Int?
 
   @@unique([tenantId, numberSlot])
+}
+
+// ═══ v4.6.39 — Sapaan Cabang: config greeting PER AKUN RELAY (userId @unique) ═══
+// Hanya berlaku untuk role 'relay' (Cabang). Hanya dikirim saat assign otomatis via
+// Menu Gateway (assignChatToAgent) — transfer/assign manual TIDAK menyentuh ini.
+// Default OFF (enabled=false) → zero behavior change.
+model RelayGreetingConfig {
+  id              Int      @id @default(autoincrement())
+  userId          Int      @unique
+  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tenantId        Int
+  enabled         Boolean  @default(false)
+  greetText       String   @default("Halo! Ada yang bisa kami bantu? 😊")
+  outsideEnabled  Boolean  @default(false)
+  outsideText     String   @default("Halo! Mohon maaf, saat ini kami sedang tutup. Pesan Anda akan kami balas saat jam buka. Terima kasih! 🙏")
+  monFriEnabled   Boolean  @default(true)
+  monFriStart     String   @default("08:00")
+  monFriEnd       String   @default("17:00")
+  satEnabled      Boolean  @default(true)
+  satStart        String   @default("08:00")
+  satEnd          String   @default("17:00")
+  sunEnabled      Boolean  @default(true)
+  sunStart        String   @default("08:00")
+  sunEnd          String   @default("17:00")
+  updatedAt       DateTime @updatedAt
+  updatedById     Int?
+
+  @@index([tenantId])
 }
 
 // v0.8.0 — Auto Backup Chat ke Google Drive (OAuth per-user, admin only).

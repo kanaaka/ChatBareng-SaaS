@@ -539,6 +539,19 @@ async function assignChatToAgent(chat, agentId) {
       })
     } catch {}
     console.log(`[MenuGateway] auto-assign chat=${chatId} → @${agent.username} (id=${agent.id}, role=${agent.role}) via opsi menu`)
+    // v4.6.39 — Sapaan Cabang: hanya untuk assign OTOMATIS via Gateway (transfer manual
+    // tidak lewat fungsi ini). Non-fatal — gagal greeting tidak menggagalkan assign.
+    if (agent.role === 'relay') {
+      try {
+        const rg = require('./relayGreeting')
+        await rg.maybeSendRelayGreeting({
+          id: chatId, tenantId, numberSlot: chat.numberSlot, waJid: chat.waJid,
+          contactName: chat.contactName, assignedToId: agent.id,
+        }, agent.id)
+      } catch (e) {
+        console.error('[MenuGateway] relay greeting error (non-fatal):', e.message)
+      }
+    }
     return agent
   } catch (e) {
     console.error('[MenuGateway] assignChatToAgent error (non-fatal → antrean):', e.message)

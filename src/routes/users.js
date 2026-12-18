@@ -229,4 +229,28 @@ router.delete('/:id', ...rt, requireAdmin, async (req, res) => {
   }
 })
 
+// ═══ v4.6.39 — Sapaan Cabang: admin LIHAT (read-only) config greeting akun relay ═══
+// GET /api/users/:id/greeting → { config } (row apa adanya + effective default).
+// TIDAK ada endpoint admin untuk MENULIS — relay mengatur sendiri via /api/my-greeting.
+router.get('/:id/greeting', ...rt, requireAdmin, async (req, res) => {
+  try {
+    const id = parseInt(req.params.id, 10)
+    if (!Number.isFinite(id)) return res.status(400).json({ error: 'id tidak valid' })
+    const user = await prisma.user.findFirst({
+      where: { id, tenantId: req.tenantId },
+      select: { id: true, username: true, role: true, status: true },
+    })
+    if (!user) return res.status(404).json({ error: 'User tidak ditemukan' })
+    if (user.role !== 'relay') {
+      return res.status(400).json({ error: 'Sapaan Cabang hanya berlaku untuk akun Cabang (relay).' })
+    }
+    const rgSvc = require('../services/relayGreeting')
+    const cfg = await rgSvc.getConfigEffective(user.id)
+    res.json({ user: { id: user.id, username: user.username, role: user.role, status: user.status }, config: cfg })
+  } catch (e) {
+    console.error('users/:id/greeting error:', e)
+    res.status(500).json({ error: 'Internal server error' })
+  }
+})
+
 module.exports = router

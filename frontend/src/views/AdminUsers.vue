@@ -69,6 +69,13 @@
               🔑 Reset PW
             </button>
             <button
+              v-if="user.role === 'relay'"
+              @click="openGreeting(user)"
+              class="text-xs px-2.5 py-1.5 rounded bg-emerald-50 text-emerald-700 active:bg-emerald-100"
+            >
+              💬 Greeting
+            </button>
+            <button
               v-if="user.id !== auth.user.id"
               @click="deleteUser(user)"
               class="ml-auto text-xs px-2.5 py-1.5 rounded bg-red-100 text-red-700 active:bg-red-200"
@@ -130,6 +137,13 @@
                       class="text-xs px-2.5 py-1.5 rounded bg-gray-100 text-gray-700 hover:bg-gray-200"
                     >
                       🔑 Reset PW
+                    </button>
+                    <button
+                      v-if="user.role === 'relay'"
+                      @click="openGreeting(user)"
+                      class="text-xs px-2.5 py-1.5 rounded bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
+                    >
+                      💬 Greeting
                     </button>
                     <button
                       @click="deleteUser(user)"
@@ -194,6 +208,53 @@
             <button type="button" class="m3-btn m3-btn--filled" :disabled="resetPw.busy || !resetPw.canSubmit" @click="submitResetPw">
               {{ resetPw.busy ? 'Mereset...' : 'Reset' }}
             </button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+
+    <!-- v4.6.39 — Sapaan Cabang (READ-ONLY) untuk akun Cabang -->
+    <Teleport to="body">
+      <div v-if="greeting.user" class="m3-dialog-backdrop" @click.self="closeGreeting">
+        <div role="dialog" aria-modal="true" aria-label="Sapaan cabang" class="m3-dialog" style="max-width: 520px; width: calc(100vw - 32px);">
+          <h2 class="m3-dialog__headline">💬 Sapaan Cabang — @{{ greeting.user.username }}</h2>
+          <div class="m3-dialog__body">
+            Hanya bisa dilihat. Akun Cabang mengatur sendiri lewat ⚙️ Pengaturan → 🌿 Sapaan Cabang.
+          </div>
+          <div v-if="greeting.loading" class="text-sm text-gray-400 py-4">Memuat...</div>
+          <div v-else-if="greeting.error" class="text-sm text-red-600 py-4">{{ greeting.error }}</div>
+          <div v-else class="space-y-3 text-sm">
+            <div class="flex items-center gap-2">
+              <span class="text-xs text-gray-500 w-28">Status</span>
+              <span :class="['text-xs px-2 py-0.5 rounded font-medium', greeting.config.enabled ? 'bg-green-100 text-green-700' : 'bg-gray-100 text-gray-600']">
+                {{ greeting.config.enabled ? 'Aktif' : 'Nonaktif' }}
+              </span>
+            </div>
+            <div>
+              <div class="text-xs text-gray-500 mb-1">Sapaan (dalam jam buka)</div>
+              <div class="px-3 py-2 rounded-lg bg-gray-50 whitespace-pre-wrap text-gray-800">{{ greeting.config.greetText || '—' }}</div>
+            </div>
+            <div class="flex items-center gap-2">
+              <span class="text-xs text-gray-500 w-28">Sapaan luar jam</span>
+              <span :class="['text-xs px-2 py-0.5 rounded font-medium', greeting.config.outsideEnabled ? 'bg-green-100 text-green-700' : 'bg-gray-100 text-gray-600']">
+                {{ greeting.config.outsideEnabled ? 'Aktif' : 'Nonaktif' }}
+              </span>
+            </div>
+            <div v-if="greeting.config.outsideEnabled">
+              <div class="text-xs text-gray-500 mb-1">Teks luar jam</div>
+              <div class="px-3 py-2 rounded-lg bg-gray-50 whitespace-pre-wrap text-gray-800">{{ greeting.config.outsideText || '—' }}</div>
+            </div>
+            <div>
+              <div class="text-xs text-gray-500 mb-1">Jam buka (WIB)</div>
+              <div class="grid grid-cols-1 gap-1 text-xs text-gray-700">
+                <div class="flex justify-between"><span class="text-gray-500">Senin–Jumat</span><span>{{ greeting.config.monFriEnabled ? `${greeting.config.monFriStart} – ${greeting.config.monFriEnd}` : 'Tutup' }}</span></div>
+                <div class="flex justify-between"><span class="text-gray-500">Sabtu</span><span>{{ greeting.config.satEnabled ? `${greeting.config.satStart} – ${greeting.config.satEnd}` : 'Tutup' }}</span></div>
+                <div class="flex justify-between"><span class="text-gray-500">Minggu</span><span>{{ greeting.config.sunEnabled ? `${greeting.config.sunStart} – ${greeting.config.sunEnd}` : 'Tutup' }}</span></div>
+              </div>
+            </div>
+          </div>
+          <div class="m3-dialog__actions">
+            <button type="button" class="m3-btn m3-btn--text" @click="closeGreeting">Tutup</button>
           </div>
         </div>
       </div>
@@ -330,6 +391,25 @@ async function submitResetPw() {
   } finally {
     resetPw.busy = false
   }
+}
+
+// v4.6.39 — Sapaan Cabang (read-only)
+const greeting = ref({ user: null, config: null, loading: false, error: '' })
+
+async function openGreeting(user) {
+  greeting.value = { user, config: null, loading: true, error: '' }
+  try {
+    const res = await axios.get(`${API}/api/users/${user.id}/greeting`)
+    greeting.value.config = res.data.config
+  } catch (e) {
+    greeting.value.error = e.response?.data?.error || 'Gagal memuat sapaan cabang'
+  } finally {
+    greeting.value.loading = false
+  }
+}
+
+function closeGreeting() {
+  greeting.value = { user: null, config: null, loading: false, error: '' }
 }
 
 function onResetPwKeydown(e) {

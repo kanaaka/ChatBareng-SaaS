@@ -1,3 +1,45 @@
+# v4.6.39 — Sapaan Cabang (Relay Greeting) — 2026-12-18
+
+Ide Kanaka: akun **Cabang (relay)** punya pengaturan sapaan sendiri — setelah pelanggan
+memilih cabang lewat Menu Gateway, chat masuk Mine cabang itu dan langsung disapa
+("Halo, kami Mazaya Mulyosari..."). Hanya berlaku untuk **auto-assign via Gateway**;
+transfer/assign manual TIDAK memicu sapaan (otomatis bypass).
+
+## Keputusan desain (Kanaka 2026-12-18)
+- Nama menu: **🌿 Sapaan Cabang** (di ⚙️ Pengaturan, hanya muncul untuk role `relay`).
+- **Hanya role relay** — CS/Admin ikut greeting Pusat, tidak punya config ini.
+- Default **OFF** untuk semua akun (belum ada row = tidak kirim apa pun).
+- Jam buka penuh 3 tipe hari (Sen–Jum / Sab / Min), pola sama AutoReply.
+- Kuota pakai **marker sendiri** (`Chat.relayGreetedAt`) — tidak berbagi kuota menu/away.
+- Satu chat = satu sapaan.
+- `replyText` opsi menu tetap dikirim (pelanggan bisa dapat 2 bubble — sesuai keputusan).
+- Tenant outside-hours tetap menang (D5) — konfigurasi, tanpa perubahan kode.
+
+## Yang berubah (ADDITIVE semua)
+- `prisma`: model `RelayGreetingConfig` (userId @unique, tenantId, enabled, greetText,
+  outsideEnabled, outsideText, monFri/sat/sun Enabled+Start+End, updatedAt, updatedById)
+  + `Chat.relayGreetedAt DateTime?` + relasi `User.relayGreetingConfig`.
+  Migration `2026121800000100_v4639_relay_greeting`.
+- `src/services/relayGreeting.js`: `getConfig`, `getConfigEffective`,
+  `maybeSendRelayGreeting(chat, userId)` — relay-only, default OFF, marker atomik
+  (revert bila gagal kirim), in-hours → greetText / outside+enabled → outsideText,
+  kirim pola `sendAutoMessage` (senderId null, isAuto true).
+- `src/services/menuGateway.js`: di `assignChatToAgent()` setelah assign sukses →
+  kalau `agent.role === 'relay'` → `maybeSendRelayGreeting` (non-fatal).
+  Transfer/assign manual (`routes/chats.js`) tidak memanggil ini → bypass.
+- `src/routes/relayGreeting.js`: `GET/PUT /api/my-greeting` — scope `req.user.id`,
+  **403 untuk role selain relay**, validasi HH:mm/start<end/teks ≤1000/field asing.
+- `src/routes/users.js`: `GET /api/users/:id/greeting` — **admin read-only** (400 bila
+  user bukan relay); TIDAK ada endpoint tulis admin.
+- `src/server.js`: mount `/api` → relayGreetingRoutes.
+- FE `Settings.vue`: kartu **🌿 Sapaan Cabang** (hanya role relay) — toggle aktif,
+  greetText, toggle+outsideText, jam buka per hari.
+- FE `AdminUsers.vue`: tombol **💬 Greeting** di baris user `role === 'relay'` → modal
+  read-only (status, teks, jam buka).
+
+## Test
+`tests/v4639-relay-greeting.test.js` (7 kasus) — total 81 pass (12 file).
+
 # v4.6.38 — Auto-assign agent via Menu Gateway (opsi menu → agent / Cabang) — 2026-12-18
 
 Permintaan Kanaka: menu gateway bisa memilih **agent tujuan** per opsi; kasus Mazaya

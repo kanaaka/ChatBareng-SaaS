@@ -49,6 +49,7 @@ const csatRoutes = require('./routes/csat') // v0.10.0 — CSAT Survey (admin)
 const appConfigRoutes = require('./routes/appConfig') // v0.12.9 — AppConfig global (admin)
 const scheduledRoutes = require('./routes/scheduled') // v0.10.0 — Pesan Terjadwal
 const menuGatewayRoutes = require('./routes/menuGateway') // v0.13.0 — Menu Gateway (admin)
+const relayGreetingRoutes = require('./routes/relayGreeting') // v4.6.39 — Sapaan Cabang (relay)
 const aiKnowledgeRoutes = require('./routes/aiKnowledge') // v4.0.0 — CB-AI Knowledge (admin)
 const groupRoutes = require('./routes/groups') // v0.14.0 — Manajemen Grup (PIC Model)
 const channelsRoutes = require('./routes/channels') // v4.1.0 — Channels (WA Channel archive, read-only, admin)
@@ -249,6 +250,7 @@ app.use('/api/csat', csatRoutes) // v0.10.0 — CSAT Survey (admin)
 app.use('/api/app-config', appConfigRoutes) // v0.12.9 — AppConfig global (admin)
 app.use('/api/scheduled', scheduledRoutes) // v0.10.0 — Pesan Terjadwal
 app.use('/api/menu-gateway', menuGatewayRoutes) // v0.13.0 — Menu Gateway (admin). Sweep di-init saat boot sejak v3.9.8.
+app.use('/api', relayGreetingRoutes) // v4.6.39 — /api/my-greeting (Sapaan Cabang, relay only)
 app.use('/api/ai-knowledge', aiKnowledgeRoutes) // v4.0.0 — ChatBareng AI (CB-AI) Knowledge (admin)
 app.use('/api/groups', groupRoutes) // v0.14.0 — Manajemen Grup (PIC Model)
 app.use('/api/channels', channelsRoutes) // v4.1.0 — Channels (WA Channel archive, read-only, admin; D8 tanpa plan gate)

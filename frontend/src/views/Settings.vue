@@ -48,6 +48,68 @@
         </div>
       </div>
 
+      <!-- v4.6.39 — Sapaan Cabang (hanya akun Cabang/relay) -->
+      <div v-if="auth.user?.role === 'relay'" class="m3-card p-6">
+        <h2 class="text-lg font-semibold mb-1">🌿 Sapaan Cabang</h2>
+        <p class="text-sm text-gray-500 mb-4">
+          Sapaan otomatis yang dikirim saat pelanggan memilih cabangmu lewat Menu Gateway.
+          Hanya berlaku untuk akunmu sendiri — tidak mengubah pengaturan tenant.
+        </p>
+        <div v-if="rgLoading" class="text-sm text-gray-400">Memuat...</div>
+        <form v-else @submit.prevent="saveRelayGreeting" class="space-y-4">
+          <label class="flex items-center gap-2 text-sm font-medium">
+            <input v-model="rg.enabled" type="checkbox" class="w-4 h-4 accent-wa-green" />
+            Aktifkan sapaan cabang
+          </label>
+
+          <div>
+            <label class="block text-sm font-medium mb-1">Sapaan (dalam jam buka)</label>
+            <textarea v-model="rg.greetText" rows="3" maxlength="1000"
+              class="w-full px-3 py-2 border border-[var(--md-sys-color-outline)] rounded-lg text-sm bg-[var(--md-sys-color-surface-container-lowest)] focus:outline-none focus:ring-2 focus:ring-wa-green"
+              placeholder="mis. Halo, kami Mazaya Mulyosari, ada yang bisa kami bantu?"></textarea>
+            <div class="text-right text-[10px] text-gray-400">{{ (rg.greetText || '').length }}/1000</div>
+          </div>
+
+          <div class="border-t border-gray-100 pt-3">
+            <label class="flex items-center gap-2 text-sm font-medium">
+              <input v-model="rg.outsideEnabled" type="checkbox" class="w-4 h-4 accent-wa-green" />
+              Kirim sapaan lain saat di luar jam buka
+            </label>
+            <div v-if="rg.outsideEnabled" class="mt-2">
+              <textarea v-model="rg.outsideText" rows="3" maxlength="1000"
+                class="w-full px-3 py-2 border border-[var(--md-sys-color-outline)] rounded-lg text-sm bg-[var(--md-sys-color-surface-container-lowest)] focus:outline-none focus:ring-2 focus:ring-wa-green"
+                placeholder="mis. Halo, maaf cabang Mulyosari buka pukul 08.00–17.00."></textarea>
+              <div class="text-right text-[10px] text-gray-400">{{ (rg.outsideText || '').length }}/1000</div>
+            </div>
+          </div>
+
+          <div class="border-t border-gray-100 pt-3">
+            <div class="text-sm font-medium mb-2">Jam buka cabang (WIB)</div>
+            <div class="space-y-2">
+              <div v-for="d in rgDays" :key="d.key" class="flex flex-wrap items-center gap-2 text-sm">
+                <label class="flex items-center gap-1.5 w-28">
+                  <input v-model="rg[d.key + 'Enabled']" type="checkbox" class="w-4 h-4 accent-wa-green" />
+                  {{ d.label }}
+                </label>
+                <input v-model="rg[d.key + 'Start']" type="time" :disabled="!rg[d.key + 'Enabled']"
+                  class="px-2 py-1 border border-gray-300 rounded text-sm disabled:opacity-50" />
+                <span class="text-gray-400">–</span>
+                <input v-model="rg[d.key + 'End']" type="time" :disabled="!rg[d.key + 'Enabled']"
+                  class="px-2 py-1 border border-gray-300 rounded text-sm disabled:opacity-50" />
+              </div>
+            </div>
+            <p class="text-xs text-gray-400 mt-2">Hari yang tidak dicentang dianggap tutup sepanjang hari.</p>
+          </div>
+
+          <div v-if="rgError" class="text-sm text-red-600">{{ rgError }}</div>
+          <div v-if="rgSuccess" class="text-sm text-green-600">{{ rgSuccess }}</div>
+          <button type="submit" :disabled="rgSaving"
+            class="px-4 py-2 bg-wa-green text-white rounded-lg text-sm hover:bg-green-600 disabled:opacity-50">
+            {{ rgSaving ? 'Menyimpan...' : 'Simpan Sapaan Cabang' }}
+          </button>
+        </form>
+      </div>
+
       <!-- Change Password -->
       <div class="m3-card p-6">
         <h2 class="text-lg font-semibold mb-4">Change Password</h2>
@@ -184,6 +246,61 @@ import { pushSupported as checkPushSupported, isSubscribed, initPush, disablePus
 
 const API = import.meta.env.VITE_API_URL || ''
 const auth = useAuthStore()
+
+// v4.6.39 — Sapaan Cabang (relay)
+const rgDays = [
+  { key: 'monFri', label: 'Sen–Jum' },
+  { key: 'sat', label: 'Sabtu' },
+  { key: 'sun', label: 'Minggu' },
+]
+const rgLoading = ref(true)
+const rgSaving = ref(false)
+const rgError = ref('')
+const rgSuccess = ref('')
+const rg = ref({
+  enabled: false, greetText: '', outsideEnabled: false, outsideText: '',
+  monFriEnabled: true, monFriStart: '08:00', monFriEnd: '17:00',
+  satEnabled: true, satStart: '08:00', satEnd: '17:00',
+  sunEnabled: true, sunStart: '08:00', sunEnd: '17:00',
+})
+
+async function loadRelayGreeting() {
+  if (auth.user?.role !== 'relay') { rgLoading.value = false; return }
+  rgLoading.value = true
+  try {
+    const res = await axios.get(`${API}/api/my-greeting`)
+    const c = res.data?.config || {}
+    rg.value = {
+      enabled: !!c.enabled,
+      greetText: c.greetText || '',
+      outsideEnabled: !!c.outsideEnabled,
+      outsideText: c.outsideText || '',
+      monFriEnabled: c.monFriEnabled !== false, monFriStart: c.monFriStart || '08:00', monFriEnd: c.monFriEnd || '17:00',
+      satEnabled: c.satEnabled !== false, satStart: c.satStart || '08:00', satEnd: c.satEnd || '17:00',
+      sunEnabled: c.sunEnabled !== false, sunStart: c.sunStart || '08:00', sunEnd: c.sunEnd || '17:00',
+    }
+  } catch (e) {
+    rgError.value = e.response?.data?.error || 'Gagal memuat sapaan cabang'
+  } finally {
+    rgLoading.value = false
+  }
+}
+
+async function saveRelayGreeting() {
+  rgError.value = ''
+  rgSuccess.value = ''
+  rgSaving.value = true
+  try {
+    const res = await axios.put(`${API}/api/my-greeting`, rg.value)
+    const c = res.data?.config || {}
+    rg.value = { ...rg.value, ...c }
+    rgSuccess.value = c.enabled ? 'Sapaan cabang disimpan & aktif.' : 'Sapaan cabang disimpan (nonaktif).'
+  } catch (e) {
+    rgError.value = e.response?.data?.error || 'Gagal menyimpan sapaan cabang'
+  } finally {
+    rgSaving.value = false
+  }
+}
 const pwa = usePwaStore()
 const toast = useToastStore()
 
@@ -274,7 +391,10 @@ async function installApp() {
   }
 }
 
-onMounted(refreshPushState)
+onMounted(() => {
+  refreshPushState()
+  loadRelayGreeting()
+})
 
 async function changePassword() {
   pwError.value = ''
