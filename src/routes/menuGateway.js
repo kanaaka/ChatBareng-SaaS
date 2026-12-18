@@ -66,7 +66,7 @@ const ALLOWED_TOP_FIELDS = new Set([
   'options',
 ])
 // v4.0.0 — §7b CB-AI per-opsi (D9): answerMode + aiDocIds (≤200 char, id divalidasi milik tenant)
-const ALLOWED_OPTION_FIELDS = new Set(['position', 'label', 'aliases', 'replyText', 'tagId', 'aiDescription', 'answerMode', 'aiDocIds'])
+const ALLOWED_OPTION_FIELDS = new Set(['position', 'label', 'aliases', 'replyText', 'tagId', 'aiDescription', 'answerMode', 'aiDocIds', 'assignAgentId']) // v4.6.38 — auto-assign via gateway
 const ANSWER_MODES = ['text', 'ai_knowledge']
 const AI_DOC_IDS_MAX = 200
 
@@ -78,6 +78,24 @@ const AI_DESC_MAX_LEN = 200
 // Fallback field-level → message top-level (kontrak 400 { error, errors })
 function topMessage(errors) {
   return (errors.find(e => e.startsWith('Field tidak dikenal')) || errors[0] || 'Payload tidak valid')
+}
+
+// v4.6.38 — target auto-assign harus user AKTIF milik tenant yang sama (bukan super_admin)
+async function validateAssignAgentId(value, label, tenantId, errors) {
+  if (value === null || value === undefined) return null
+  if (!Number.isInteger(value)) {
+    errors.push(`${label} harus integer atau null`)
+    return null
+  }
+  const user = await prisma.user.findFirst({
+    where: { id: value, tenantId, status: 'active', role: { not: 'super_admin' } },
+    select: { id: true },
+  })
+  if (!user) {
+    errors.push(`${label} tidak valid — agent tidak ditemukan / tidak aktif di tenant ini`)
+    return null
+  }
+  return value
 }
 
 async function validateTagId(value, label, errors) {
@@ -95,7 +113,7 @@ async function validateTagId(value, label, errors) {
 }
 
 // ── Validasi KERAS §8 — return { data } tanpa options, atau null (errors terisi) ──
-async function validatePayload(body, errors) {
+async function validatePayload(body, errors, tenantId = null) {
   const bodyKeys = Object.keys(body || {})
   for (const key of bodyKeys) {
     if (!ALLOWED_TOP_FIELDS.has(key)) errors.push(`Field tidak dikenal: ${key}`)
@@ -310,7 +328,12 @@ async function validatePayload(body, errors) {
             }
           }
         }
-        parsed.push({ position: o.position, label: o.label, aliases, replyText, tagId, aiDescription, answerMode, aiDocIds })
+        // ── v4.6.38 — assignAgentId (auto-assign via gateway; null = antrean umum) ──
+        let assignAgentId = null
+        if (o.assignAgentId !== undefined && o.assignAgentId !== null) {
+          assignAgentId = await validateAssignAgentId(o.assignAgentId, `options[${i}].assignAgentId`, tenantId, errors)
+        }
+        parsed.push({ position: o.position, label: o.label, aliases, replyText, tagId, aiDescription, answerMode, aiDocIds, assignAgentId })
       }
 
       // ≥1 opsi wajib punya replyText non-kosong (§8)
@@ -613,7 +636,7 @@ router.put('/', ...rt, featMenuGatewayGate, async (req, res) => {
       }
     }
 
-    const { data } = (await validatePayload(body, errors)) || {}
+    const { data } = (await validatePayload(body, errors, req.tenantId)) || {}
     if (!data) {
       return res.status(400).json({ error: topMessage(errors), errors })
     }
@@ -746,6 +769,7 @@ router.put('/', ...rt, featMenuGatewayGate, async (req, res) => {
               aiDescription: o.aiDescription || '', // v3.9.25 — D8
               answerMode: o.answerMode || 'text', // v4.0.0 — §7b D9
               aiDocIds: o.aiDocIds || '', // v4.0.0 — §7b D9 (kosong = whole KB)
+              assignAgentId: o.assignAgentId ?? null, // v4.6.38 — auto-assign via gateway
             })),
           })
         }

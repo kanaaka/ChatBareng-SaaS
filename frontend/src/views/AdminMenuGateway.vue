@@ -302,14 +302,29 @@
               class="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-green-500"
               placeholder="Balasan konfirmasi saat opsi ini dipilih (mis. 'Siap Kak {name}, kami segera proses.')"
             ></textarea>
-            <label class="text-xs text-gray-500 flex items-center gap-2">
-              Tag kontak:
-              <TagSelect
-                v-model="opt.tagId"
-                :tags="tags"
-                @created="t => upsertLocalTag(t)"
-              />
-            </label>
+            <div class="flex flex-wrap items-center gap-x-4 gap-y-1">
+              <label class="text-xs text-gray-500 flex items-center gap-2">
+                Tag kontak:
+                <TagSelect
+                  v-model="opt.tagId"
+                  :tags="tags"
+                  @created="t => upsertLocalTag(t)"
+                />
+              </label>
+              <!-- v4.6.38 — Auto-assign agent via Gateway: opsi dipilih → chat langsung ke Mine agent -->
+              <label class="text-xs text-gray-500 flex items-center gap-2">
+                Auto-assign ke agent:
+                <select
+                  v-model="opt.assignAgentId"
+                  class="px-2 py-1.5 border border-gray-300 rounded-lg text-xs text-gray-700 focus:outline-none focus:ring-2 focus:ring-green-500"
+                >
+                  <option :value="null">(None) — masuk antrean umum</option>
+                  <option v-for="a in agents" :key="a.id" :value="a.id">
+                    @{{ a.username }} ({{ roleLabel(a.role) }})
+                  </option>
+                </select>
+              </label>
+            </div>
             <!-- v3.9.25 — Deskripsi AI (D8): konteks route utk LLM classifier (≤200) -->
             <div>
               <textarea
@@ -465,6 +480,7 @@ const { confirmAction } = useConfirm()
 
 const saving = ref(false)
 const tags = ref([])
+const agents = ref([]) // v4.6.38 — kandidat auto-assign (user aktif tenant)
 
 const form = ref({
   enabled: false,
@@ -552,7 +568,7 @@ const introPreview = computed(() => {
 
 function emptyOption(position) {
   // v4.0.0 — §7b: + answerMode ('text'|'ai_knowledge') & aiDocIds (csv string; kosong = whole KB)
-  return { position, label: '', aliases: '', replyText: '', tagId: null, aiDescription: '', answerMode: 'text', aiDocIds: '', aiDocIdsList: [] }
+  return { position, label: '', aliases: '', replyText: '', tagId: null, assignAgentId: null, aiDescription: '', answerMode: 'text', aiDocIds: '', aiDocIdsList: [] }
 }
 
 // v4.0.0 — toggle scope dokumen per-opsi (tickbox) → sinkron aiDocIdsList + csv string
@@ -579,7 +595,7 @@ function upsertLocalTag(tag) {
 
 async function removeOption(idx) {
   const opt = form.value.options[idx]
-  const hasValue = (opt.label || '').trim() || (opt.replyText || '').trim() || opt.tagId
+  const hasValue = (opt.label || '').trim() || (opt.replyText || '').trim() || opt.tagId || opt.assignAgentId
   if (hasValue) {
     const ok = await confirmAction({
       title: 'Hapus opsi?',
@@ -639,6 +655,7 @@ function normalizeOptions(list) {
     aliases: o.aliases || '',
     replyText: o.replyText || '',
     tagId: o.tagId ?? null,
+    assignAgentId: o.assignAgentId ?? null,
     aiDescription: o.aiDescription || '',
     answerMode: (o.answerMode === 'ai_knowledge' && kbPlanOk.value) ? 'ai_knowledge' : 'text', // v4.0.0a hotfix — coerce text bila plan ✗ (PUT gak 403)
     aiDocIds: o.aiDocIds || '',
@@ -754,6 +771,7 @@ async function save() {
         aliases: o.aliases || '',
         replyText: o.replyText,
         tagId: o.tagId,
+        assignAgentId: o.assignAgentId ?? null,
         aiDescription: (o.aiDescription || '').trim(),
         // v4.0.0 — §7b D9 (aiDocIds csv; kosong = whole KB)
         answerMode: (o.answerMode === 'ai_knowledge' && kbPlanOk.value) ? 'ai_knowledge' : 'text', // v4.0.0a hotfix — plan ✗ → text (PUT gak 403)
@@ -834,6 +852,13 @@ watch(selectedScope, () => {
   loadScopeConfig()
 })
 
+function roleLabel(role) {
+  if (role === 'relay') return 'Cabang'
+  if (role === 'admin') return 'Admin'
+  if (role === 'cs') return 'CS'
+  return role
+}
+
 onMounted(async () => {
   // R2-fix Kimi: fetchAll () di-rename ke loadScopeConfig, + fetchOptions diperlukannya
   // utk prefill dropdown (dulu gak pernah dipanggil di mount — dropdown kosong)
@@ -843,5 +868,10 @@ onMounted(async () => {
     const res = await axios.get(`${API}/api/tags`)
     tags.value = res.data.tags || []
   } catch (e) { console.error('Fetch tags error:', e) }
+  try {
+    // v4.6.38 — user aktif tenant utk dropdown Auto-assign (semua role, tanpa super_admin)
+    const res = await axios.get(`${API}/api/users`)
+    agents.value = (res.data.users || []).filter(u => u.status === 'active' && u.role !== 'super_admin')
+  } catch (e) { console.error('Fetch agents error:', e) }
 })
 </script>

@@ -274,6 +274,11 @@ model MenuGatewayOption {
   // aiDocIds: csv AiKnowledgeDoc.id (≤200 char; id divalidasi milik tenant; kosong = whole KB).
   answerMode    String            @default("text") // "text" | "ai_knowledge"
   aiDocIds      String            @default("")
+  // ═══ v4.6.38 — Auto-assign agent via Gateway (ADDITIVE kolom, default NULL = perilaku lama) ═══
+  // Saat opsi ini dipilih (keyword/angka/AI classifier), chat langsung di-assign ke user ini
+  // (assignedToId + queuedAt=null, tidak pernah masuk antrean umum). null = antrean umum.
+  // Nilai = User.id tenant yang sama (divalidasi di route, harus active).
+  assignAgentId Int?
   config        MenuGatewayConfig @relation(fields: [configId], references: [id], onDelete: Cascade)
 
   @@unique([configId, position])

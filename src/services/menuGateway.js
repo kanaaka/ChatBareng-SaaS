@@ -444,8 +444,23 @@ async function handleChoiceWithText(chatId, plaintextText, customerTextForKb = n
       }
     }
 
-    // Queue-kan (FIFO key baru) + broadcast
-    await queueChatAfterMenu(chat)
+    // v4.6.38 — auto-assign via gateway: chat SUDAH dipegang agent (Mine-nya) →
+    // JANGAN queue-kan ke antrean umum; cukup bersihkan limbo + broadcast.
+    const fresh = await prisma.chat.findUnique({ where: { id: chatId }, select: { assignedToId: true } })
+    if (fresh && fresh.assignedToId) {
+      await prisma.chat.updateMany({
+        where: { id: chatId, tenantId, menuState: 'done' },
+        data: { queuedAt: null },
+      })
+      broadcast.emitToTenant(tenantId, 'chat_update', { chatId, queuedAt: null, menuState: 'done', assignedToId: fresh.assignedToId })
+      try {
+        const queue = require('../socket/queue')
+        queue.emitQueueUpdate(tenantId)
+      } catch {}
+    } else {
+      // Queue-kan (FIFO key baru) + broadcast
+      await queueChatAfterMenu(chat)
+    }
     broadcast.emitToTenant(tenantId, 'menu_waiting_update', { count: await countWaiting(tenantId) })
     console.log(`[MenuGateway] ${opt ? `opsi ${opt.position} (${opt.label})` : (aiOpt ? `opsi ${aiOpt.position} (${aiOpt.label}) via AI` : 'fallback')} → done & queued: chat=${chatId} (tenant ${tenantId})`)
     return true
@@ -469,6 +484,67 @@ async function handleChoiceWithText(chatId, plaintextText, customerTextForKb = n
  * mengganti ISI pesan opsi, bukan alurnya. Classifier (viaLabel='ai') TIDAK kehitung.
  */
 const CBAI_REPLY_FALLBACK_LIMIT = 600 // jawaban AI ≤600 char + footer (mirror ANSWER_MAX_CHARS)
+
+// ─── v4.6.38 — Auto-assign agent via Gateway ────────────────────────────
+/**
+ * Assign chat ke agent (user tenant) TANPA lewat antrean — pola persis assign
+ * manual: assignedToId + queuedAt=null + firstAssignedAt/lastAssignedAt +
+ * ChatEvent(type 'assigned', source 'menu'). Return user (atau null bila
+ * user sudah tidak valid → chat jatuh ke antrean umum, aman).
+ */
+async function assignChatToAgent(chat, agentId) {
+  const chatId = chat.id
+  const tenantId = chat.tenantId
+  try {
+    const agent = await prisma.user.findFirst({
+      where: { id: Number(agentId), tenantId, status: 'active', role: { not: 'super_admin' } },
+      select: { id: true, username: true, role: true },
+    })
+    if (!agent) {
+      console.error(`[MenuGateway] auto-assign: agent=${agentId} tidak valid utk tenant=${tenantId} — chat=${chatId} jatuh ke antrean`)
+      return null
+    }
+    const nowTs = new Date()
+    await prisma.chat.updateMany({
+      where: { id: chatId, tenantId, status: 'open' },
+      data: {
+        assignedToId: agent.id,
+        queuedAt: null, // keluar dari antrean (tidak pernah masuk umum)
+        firstAssignedAt: chat.firstAssignedAt || nowTs,
+        lastAssignedAt: nowTs,
+      },
+    })
+    await prisma.chatEvent.create({
+      data: { tenantId, chatId, userId: agent.id, type: 'assigned', source: 'menu', createdAt: nowTs },
+    }).catch(() => {})
+    await prisma.chatEvent.create({
+      data: { tenantId, chatId, userId: null, type: 'menu_assign', source: 'menu', createdAt: nowTs },
+    }).catch(() => {})
+    broadcast.emitToTenant(tenantId, 'chat_update', {
+      chatId, assignedTo: { id: agent.id, username: agent.username }, queuedAt: null, menuAssigned: true,
+    })
+    try {
+      const queue = require('../socket/queue')
+      queue.emitQueueUpdate(tenantId)
+    } catch {}
+    try {
+      const push = require('../push')
+      push.sendToUser(agent.id, {
+        kind: 'assigned',
+        chatId,
+        title: 'Chat masuk ke kamu (Menu Gateway)',
+        body: chat.contactName || chat.contactPhone || chat.waJid || String(chatId),
+        url: `/?chat=${chatId}`,
+      })
+    } catch {}
+    console.log(`[MenuGateway] auto-assign chat=${chatId} → @${agent.username} (id=${agent.id}, role=${agent.role}) via opsi menu`)
+    return agent
+  } catch (e) {
+    console.error('[MenuGateway] assignChatToAgent error (non-fatal → antrean):', e.message)
+    return null
+  }
+}
+
 async function executeGatewayChoice(chat, cfg, opt, viaLabel, customerTextForKb = null) {
   const chatId = chat.id
   const tenantId = chat.tenantId
@@ -563,6 +639,16 @@ async function executeGatewayChoice(chat, cfg, opt, viaLabel, customerTextForKb 
   // Tag kontak (persistent) + mirror chat — bila opsi punya tag
   if (opt.tagId && chat.contact) {
     await tagContactAndMirror(tenantId, chat.contact.id, opt.tagId, chatId, null)
+  }
+  // ═══ v4.6.38 — Auto-assign agent via Gateway ═══
+  // Opsi punya assignAgentId → chat LANGSUNG dipegang agent itu (Mine-nya), tidak
+  // pernah masuk antrean umum. Efek samping = persis assign manual CS/Admin:
+  // assignedToId di-set, queuedAt=null, first/lastAssignedAt diisi. Role relay
+  // (Cabang) memang tak bisa Take — chat cukup muncul di tab Mine-nya. Offline
+  // TETAP di-assign (keputusan Kanaka 2026-12-18). Fallback/timeout TIDAK lewat sini.
+  let assignedAgent = null
+  if (opt.assignAgentId) {
+    assignedAgent = await assignChatToAgent(chat, opt.assignAgentId)
   }
   if (viaLabel === 'ai') {
     console.log(`[MenuGateway] opsi ${opt.position} (${opt.label}) dipilih via AI classifier (chat=${chatId})`)

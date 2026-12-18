@@ -1,3 +1,31 @@
+# v4.6.38 — Auto-assign agent via Menu Gateway (opsi menu → agent / Cabang) — 2026-12-18
+
+Permintaan Kanaka: menu gateway bisa memilih **agent tujuan** per opsi; kasus Mazaya
+(2 cabang) — pelanggan memilih "Cabang Mulyosari" → chat langsung dipegang akun
+Cabang itu, tidak pernah masuk antrean umum. Semua rule lama TIDAK diubah
+(`/take-next`, transfer, role Cabang, aturan relay online).
+
+## Yang berubah
+- `MenuGatewayOption.assignAgentId Int?` (ADDITIVE, default NULL = perilaku lama).
+- **service** `assignChatToAgent(chat, agentId)` di `executeGatewayChoice`:
+  `assignedToId` di-set, `queuedAt=null`, `firstAssignedAt`/`lastAssignedAt` diisi,
+  `ChatEvent assigned (source 'menu')` + `menu_assign`, `chat_update` + `queue_update`
+  + push ke agent. Validasi: user **tenant sama**, `status='active'`, bukan super_admin.
+- `handleChoiceWithText`: kalau chat sudah dipegang agent → **tidak** memanggil
+  `queueChatAfterMenu` (tidak masuk antrean umum); cukup bersihkan `queuedAt`.
+- **route** `PUT /api/menu-gateway`: `assignAgentId` diterima (ALLOWED_OPTION_FIELDS),
+  divalidasi `validateAssignAgentId` (tenant + active), disimpan di opsi.
+- **FE** `AdminMenuGateway.vue`: dropdown **"Auto-assign ke agent"** di tiap opsi
+  (di samping Tag kontak) — `(None) — masuk antrean umum` + daftar user aktif tenant
+  (`@user (Cabang/CS/Admin)`).
+- AI Hybrid otomatis ikut: classifier memilih opsi → jalur `executeGatewayChoice`
+  yang sama → assign jalan. Isi `aiDescription` opsi dengan konteks cabang.
+- Fallback & timeout **tidak** di-assign (tetap antrean umum); cabang offline tetap
+  di-assign (masuk Mine-nya, dibaca nanti).
+
+## Test
+`tests/v4638-gateway-auto-assign.test.js` (6 kasus) — total 74 pass (10 file).
+
 # v4.6.28–v4.6.37 — Import async + progress, hardening keamanan, ack `<status>` (akar tuli ~50 menit), CSV RFC4180, tab Resolved kedip, revokasi token, FIX waJid import + media hilang 404 ringan — 2026-12-16/17
 
 
