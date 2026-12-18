@@ -462,7 +462,8 @@ async function handleChoiceWithText(chatId, plaintextText, customerTextForKb = n
       await queueChatAfterMenu(chat)
     }
     broadcast.emitToTenant(tenantId, 'menu_waiting_update', { count: await countWaiting(tenantId) })
-    console.log(`[MenuGateway] ${opt ? `opsi ${opt.position} (${opt.label})` : (aiOpt ? `opsi ${aiOpt.position} (${aiOpt.label}) via AI` : 'fallback')} → done & queued: chat=${chatId} (tenant ${tenantId})`)
+    const assignedNow = (await prisma.chat.findUnique({ where: { id: chatId }, select: { assignedToId: true } }))?.assignedToId
+    console.log(`[MenuGateway] ${opt ? `opsi ${opt.position} (${opt.label})` : (aiOpt ? `opsi ${aiOpt.position} (${aiOpt.label}) via AI` : 'fallback')} → done & ${assignedNow ? `AUTO-ASSIGNED ke user ${assignedNow}` : 'queued'}: chat=${chatId} (tenant ${tenantId})`)
     return true
   } catch (e) {
     console.error('[MenuGateway] handleChoice error:', e)
