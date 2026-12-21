@@ -17,11 +17,11 @@ video 1) dari 8.132 media — tersebar sejak Nov.
 - **`src/routes/media.js`**:
   - `GET /:messageId` → `mediaPath` NULL kini 404 `{code:'MEDIA_NOT_STORED'}` (dulu
     `Media not found` generik).
-  - **BARU** `POST /api/media/:messageId/retry` — download ulang pakai Baileys
-    `downloadMediaMessage` dengan `waMessageId` + `remoteJid` chat (key-only
-    synthetic), simpan via `saveMedia`, update `mediaPath`/`mediaSize`/
-    `mediaMissing=false`. 409 bila socket WA tidak tersedia, 502 bila gagal
-    download ulang.
+  - **BARU** `POST /api/media/:messageId/retry` — 409 `MEDIA_RETRY_UNAVAILABLE`
+    (jujur): Baileys `downloadMediaMessage` butuh `url` + `mediaKey` payload asli
+    yang TIDAK disimpan di DB (Message hanya metadata) → media lama tidak bisa
+    di-fetch ulang dari WA; minta pengirim kirim ulang file. Retry otomatis 3×
+    tetap berlaku untuk pesan BARU saat masuk.
 - **`scripts/backfill-missing-media.cjs`** — backfill kandidat `mediaPath` NULL +
   `waMessageId` ada: dry-run default; `--apply`, `--id=81302`, `--limit=10`.
 - **FE `ChatDetail.vue`**: tombol **🔄 Coba download ulang** muncul di bawah link

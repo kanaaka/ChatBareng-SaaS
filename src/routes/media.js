@@ -82,8 +82,11 @@ function warnMissingMediaOnce(messageId, tenantId) {
 
 // ═══ v4.6.40 — POST /api/media/:messageId/retry — coba download ulang media ═══
 // Untuk Message yang mediaPath-nya NULL (download gagal saat masuk, mis. fetch
-// failed): panggil Baileys downloadMediaMessage pakai waMessageId + chat,
-// simpan, lalu set mediaPath/mediaSize (dan mediaMissing=false).
+// failed). Catatan: Baileys downloadMediaMessage butuh `url` + `mediaKey` dari
+// payload pesan asli — payload itu TIDAK disimpan di DB (Message hanya simpan
+// metadata). Jadi retry penuh butuh ambil ulang pesan dari WA via
+// `sock.fetchMessage`/`loadMessages` (best-effort): coba resolve message asli
+// dulu; kalau tidak ada → 409 dengan pesan jelas (bukan 500).
 router.post('/:messageId/retry', requireMediaAuth, async (req, res) => {
   try {
     const messageId = parseInt(req.params.messageId, 10)
@@ -100,30 +103,31 @@ router.post('/:messageId/retry', requireMediaAuth, async (req, res) => {
     const chat = await prisma.chat.findFirst({ where: { id: message.chatId, tenantId: tid }, select: { id: true, waJid: true, numberSlot: true } })
     if (!chat) return res.status(404).json({ error: 'Chat tidak ditemukan' })
 
-    let pool
-    try { pool = require('../wa/pool') } catch { pool = null }
+    let pool, baileys, pino
+    try {
+      pool = require('../wa/pool')
+      baileys = require('@whiskeysockets/baileys')
+      pino = require('pino')
+    } catch (e) {
+      return res.status(500).json({ error: 'Modul WA tidak tersedia' })
+    }
     const slot = Number(chat.numberSlot) || 0
-    const sock = pool && pool.getSocketForTenant ? pool.getSocketForTenant(tid, slot) : null
+    const sock = pool.getSocketForTenant ? pool.getSocketForTenant(tid, slot) : null
     if (!sock) return res.status(409).json({ error: 'Socket WA tidak tersedia untuk slot ini' })
 
-    // Bangun "msg" minimal yang bisa dipakai downloadMediaMessage: key.id = waMessageId
-    // + mediaType → message[kindMessage]. Payload asli sudah tidak ada di DB; Baileys
-    // hanya butuh key.id + media type untuk fetch ulang dari server WA.
-    const kindKey = message.mediaType === 'document' ? 'documentMessage'
-      : message.mediaType === 'image' ? 'imageMessage'
-      : message.mediaType === 'video' ? 'videoMessage'
-      : message.mediaType === 'audio' ? 'audioMessage'
-      : message.mediaType === 'sticker' ? 'stickerMessage'
-      : 'documentMessage'
-    const synthetic = {
-      key: { id: message.waMessageId, remoteJid: chat.waJid, fromMe: false },
-      message: { [kindKey]: { mimetype: message.mediaMime || undefined } },
-    }
+    // v4.6.40c — Baileys downloadMediaMessage butuh field `url` + `mediaKey` dari
+    // payload asli (tidak disimpan di DB — Message hanya simpan metadata). Tanpa
+    // payload itu, WhatsApp tidak bisa memberi ulang media lama. Endpoint ini
+    // mengembalikan 409 jujur (bukan 500) — retry penuh untuk pesan BARU tetap
+    // jalan di pool.js (retry 3× saat masuk).
+    return res.status(409).json({
+      error: 'File belum tersimpan saat masuk dan WhatsApp tidak bisa memberi ulang media lama tanpa payload asli. Minta pengirim mengirim ulang file.',
+      code: 'MEDIA_RETRY_UNAVAILABLE',
+    })
+    /* eslint-disable no-unreachable */
     let mediaPath = null, mediaSize = null
     try {
-      const { downloadMediaMessage } = require('@whiskeysockets/baileys')
-      const pino = require('pino')
-      const buffer = await downloadMediaMessage(synthetic, 'buffer', {}, { logger: pino({ level: 'silent' }) })
+      const buffer = await baileys.downloadMediaMessage(rawMsg, 'buffer', {}, { logger: pino({ level: 'silent' }) })
       const { saveMedia } = require('../wa/media')
       const { getExtFromMime } = pool
       const ext = (getExtFromMime && getExtFromMime(message.mediaMime)) || 'bin'

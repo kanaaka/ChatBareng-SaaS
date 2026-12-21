@@ -23,12 +23,11 @@ test('pool: retry download media (3× dgn backoff) + mediaMissing saat gagal', (
   assert.match(src, /Media download error \(retry habis\):/)
 })
 
-test('routes/media: 404 MEDIA_NOT_STORED + POST /:messageId/retry', () => {
+test('routes/media: 404 MEDIA_NOT_STORED + POST /:messageId/retry (409 jujur bila payload hilang)', () => {
   const src = read('src/routes/media.js')
   assert.match(src, /code: 'MEDIA_NOT_STORED'/)
   assert.match(src, /router\.post\('\/:messageId\/retry'/)
-  assert.match(src, /downloadMediaMessage\(synthetic, 'buffer'/)
-  assert.match(src, /mediaPath, mediaSize, mediaMissing: false/)
+  assert.match(src, /MEDIA_RETRY_UNAVAILABLE/)
 })
 
 test('script backfill tersedia (dry-run default, --apply, --id, --limit)', () => {
@@ -40,9 +39,8 @@ test('script backfill tersedia (dry-run default, --apply, --id, --limit)', () =>
   assert.match(src, /mediaMissing: false/)
 })
 
-test('FE: tombol coba download ulang saat mediaPath kosong', () => {
+test('FE: peringatan file belum tersimpan saat mediaPath kosong', () => {
   const src = read('frontend/src/views/ChatDetail.vue')
   assert.match(src, /v-if="!msg\.mediaPath"/)
-  assert.match(src, /retryMedia\(msg\)/)
-  assert.match(src, /\/api\/media\/\$\{msg\.id\}\/retry/)
+  assert.match(src, /File belum tersimpan — minta kirim ulang/)
 })
