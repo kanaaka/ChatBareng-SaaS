@@ -80,6 +80,72 @@ function warnMissingMediaOnce(messageId, tenantId) {
   console.warn(`[Media] media hilang (404 media_expired) message=${messageId} tenant=${tenantId} — file tidak ada di disk`)
 }
 
+// ═══ v4.6.40 — POST /api/media/:messageId/retry — coba download ulang media ═══
+// Untuk Message yang mediaPath-nya NULL (download gagal saat masuk, mis. fetch
+// failed): panggil Baileys downloadMediaMessage pakai waMessageId + chat,
+// simpan, lalu set mediaPath/mediaSize (dan mediaMissing=false).
+router.post('/:messageId/retry', requireMediaAuth, async (req, res) => {
+  try {
+    const messageId = parseInt(req.params.messageId, 10)
+    const tid = req.user.role === 'super_admin'
+      ? parseInt(req.query.tenant ?? req.headers['x-tenant-id'], 10)
+      : Number(req.user.tenantId)
+    if (!Number.isFinite(tid)) return res.status(400).json({ error: 'tenant tidak valid' })
+    const message = await prisma.message.findFirst({ where: { id: messageId, tenantId: tid } })
+    if (!message) return res.status(404).json({ error: 'Pesan tidak ditemukan' })
+    if (message.mediaPath) return res.json({ ok: true, already: true, mediaPath: message.mediaPath })
+    if (!message.mediaType || !message.waMessageId) {
+      return res.status(400).json({ error: 'Pesan ini bukan media / tidak punya waMessageId — tidak bisa di-download ulang' })
+    }
+    const chat = await prisma.chat.findFirst({ where: { id: message.chatId, tenantId: tid }, select: { id: true, waJid: true, numberSlot: true } })
+    if (!chat) return res.status(404).json({ error: 'Chat tidak ditemukan' })
+
+    let pool
+    try { pool = require('../wa/pool') } catch { pool = null }
+    const slot = Number(chat.numberSlot) || 0
+    const sock = pool && pool.getSocketForTenant ? pool.getSocketForTenant(tid, slot) : null
+    if (!sock) return res.status(409).json({ error: 'Socket WA tidak tersedia untuk slot ini' })
+
+    // Bangun "msg" minimal yang bisa dipakai downloadMediaMessage: key.id = waMessageId
+    // + mediaType → message[kindMessage]. Payload asli sudah tidak ada di DB; Baileys
+    // hanya butuh key.id + media type untuk fetch ulang dari server WA.
+    const kindKey = message.mediaType === 'document' ? 'documentMessage'
+      : message.mediaType === 'image' ? 'imageMessage'
+      : message.mediaType === 'video' ? 'videoMessage'
+      : message.mediaType === 'audio' ? 'audioMessage'
+      : message.mediaType === 'sticker' ? 'stickerMessage'
+      : 'documentMessage'
+    const synthetic = {
+      key: { id: message.waMessageId, remoteJid: chat.waJid, fromMe: false },
+      message: { [kindKey]: { mimetype: message.mediaMime || undefined } },
+    }
+    let mediaPath = null, mediaSize = null
+    try {
+      const { downloadMediaMessage } = require('@whiskeysockets/baileys')
+      const pino = require('pino')
+      const buffer = await downloadMediaMessage(synthetic, 'buffer', {}, { logger: pino({ level: 'silent' }) })
+      const { saveMedia } = require('../wa/media')
+      const { getExtFromMime } = pool
+      const ext = (getExtFromMime && getExtFromMime(message.mediaMime)) || 'bin'
+      mediaPath = await saveMedia(buffer, ext)
+      mediaSize = buffer.length
+    } catch (e) {
+      console.error('[Media retry] download gagal:', e.message)
+      return res.status(502).json({ error: 'Gagal download ulang dari WhatsApp: ' + (e.message || 'unknown') })
+    }
+    if (!mediaPath) return res.status(502).json({ error: 'Download ulang menghasilkan file kosong' })
+    await prisma.message.update({
+      where: { id: message.id },
+      data: { mediaPath, mediaSize, mediaMissing: false },
+    })
+    console.log(`[Media retry] message=${message.id} → ${mediaPath} (${mediaSize} B)`)
+    return res.json({ ok: true, mediaPath, mediaSize })
+  } catch (e) {
+    console.error('Media retry error:', e)
+    res.status(500).json({ error: 'Internal server error' })
+  }
+})
+
 // GET /api/media/:messageId — serve decrypted media
 router.get('/:messageId', requireMediaAuth, async (req, res) => {
   try {
@@ -91,8 +157,13 @@ router.get('/:messageId', requireMediaAuth, async (req, res) => {
     if (!Number.isFinite(tid)) return res.status(400).json({ error: 'tenant tidak valid' })
     const message = await prisma.message.findFirst({ where: { id: messageId, tenantId: tid } })
 
-    if (!message || !message.mediaPath) {
+    if (!message) {
       return res.status(404).json({ error: 'Media not found' })
+    }
+    if (!message.mediaPath) {
+      // v4.6.40 — mediaType ada tapi file belum tersimpan (download gagal) →
+      // kode MEDIA_NOT_STORED supaya FE bisa menampilkan tombol "Coba download ulang".
+      return res.status(404).json({ error: 'Media belum tersimpan', code: 'MEDIA_NOT_STORED' })
     }
 
     // v4.6.37 — FIX: media hasil import lama tidak ikut binary (metadata saja) →

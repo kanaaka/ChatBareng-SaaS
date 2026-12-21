@@ -1,3 +1,40 @@
+# v4.6.40 — Media download gagal → retry + mediaMissing + endpoint retry + backfill — 2026-12-21
+
+Lapor Kanaka: PDF Titania (msg 81302, tenant 1, slot-1, chat 13538) gagal di-download
+— Chrome "File wasn't available on site" (`81302.json`). Data: `mediaType=document`,
+`mediaMime=application/pdf`, tapi **`mediaPath` NULL** → `GET /api/media/81302` 404
+`Media not found`. Saat masuk ada `[WA:tenant-1] fetch failed` di SystemLog
+(~1.2s setelah pesan). Total 83 media null-path (image 39, sticker 36, document 7,
+video 1) dari 8.132 media — tersebar sejak Nov.
+
+## Perubahan
+- **`src/wa/pool.js`**:
+  - `downloadMediaWithRetry(workMsg, mediaMime, logger)` — `downloadMediaMessage`
+    dicoba **3×** (backoff 1.5s → 4s); log `[v4.6.40] media download berhasil
+    setelah N percobaan` bila retry sukses.
+  - Gagal total → `logErr('Media download error (retry habis):', msg)` +
+    **`mediaMissing = true`** (disimpan ke Message; FE placeholder, bukan link mati).
+- **`src/routes/media.js`**:
+  - `GET /:messageId` → `mediaPath` NULL kini 404 `{code:'MEDIA_NOT_STORED'}` (dulu
+    `Media not found` generik).
+  - **BARU** `POST /api/media/:messageId/retry` — download ulang pakai Baileys
+    `downloadMediaMessage` dengan `waMessageId` + `remoteJid` chat (key-only
+    synthetic), simpan via `saveMedia`, update `mediaPath`/`mediaSize`/
+    `mediaMissing=false`. 409 bila socket WA tidak tersedia, 502 bila gagal
+    download ulang.
+- **`scripts/backfill-missing-media.cjs`** — backfill kandidat `mediaPath` NULL +
+  `waMessageId` ada: dry-run default; `--apply`, `--id=81302`, `--limit=10`.
+- **FE `ChatDetail.vue`**: tombol **🔄 Coba download ulang** muncul di bawah link
+  Download file bila `!msg.mediaPath` → `POST /api/media/:id/retry` → update
+  `msg.mediaPath`/`mediaSize` in-place + toast.
+- **`tests/v4640-media-retry.test.js`** (4 kasus) — total 85 pass (13 file).
+
+## Catatan
+- Media lama (import) tetap `mediaMissing=true` (v4.6.37) — retry hanya untuk
+  media yang punya `waMessageId` (bisa di-fetch ulang dari WA).
+- Backfill untuk 83 kandidat: jalankan di VPS saat WA connected →
+  `node scripts/backfill-missing-media.cjs --limit=20` (dry) lalu `--apply`.
+
 # v4.6.39 — Sapaan Cabang (Relay Greeting) — 2026-12-18
 
 Ide Kanaka: akun **Cabang (relay)** punya pengaturan sapaan sendiri — setelah pelanggan

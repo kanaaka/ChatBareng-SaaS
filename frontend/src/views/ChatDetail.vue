@@ -518,6 +518,13 @@
             </svg>
             Download file
           </a>
+          <!-- v4.6.40 — file belum tersimpan (download gagal saat masuk): tombol coba lagi -->
+          <button
+            v-if="!msg.mediaPath"
+            @click="retryMedia(msg)"
+            :disabled="retryingMedia[msg.id]"
+            class="ml-2 text-xs px-2 py-1 rounded bg-amber-50 text-amber-700 hover:bg-amber-100 border border-amber-200 disabled:opacity-50"
+          >{{ retryingMedia[msg.id] ? 'Mencoba…' : '🔄 Coba download ulang' }}</button>
         </div>
         <div v-if="msg.content" class="text-sm break-words whitespace-pre-line" style="overflow-wrap: anywhere;">{{ msg.content }}</div>
         <!-- v0.14.5 — whitespace-pre-line: preserve \n dari WA/template/copy-paste customer.
@@ -996,6 +1003,30 @@ function downloadMedia(msg) {
   document.body.appendChild(a)
   a.click()
   a.remove()
+}
+// v4.6.40 — retry download media yang gagal tersimpan (mediaPath null).
+const retryingMedia = ref({})
+async function retryMedia(msg) {
+  if (retryingMedia.value[msg.id]) return
+  retryingMedia.value = { ...retryingMedia.value, [msg.id]: true }
+  try {
+    const res = await axios.post(`${API}/api/media/${msg.id}/retry`, {}, { headers: { Authorization: `Bearer ${auth.token}` } })
+    const d = res.data || {}
+    if (d.ok && d.mediaPath) {
+      msg.mediaPath = d.mediaPath
+      msg.mediaSize = d.mediaSize
+      msg.mediaMissing = false
+      toast.show({ icon: '✅', title: 'Media tersimpan', message: 'File berhasil di-download ulang — klik Download lagi.' })
+    } else {
+      toast.show({ icon: '⚠️', title: 'Belum berhasil', message: d.error || 'Media masih tidak tersedia' })
+    }
+  } catch (e) {
+    toast.show({ icon: '⚠️', title: 'Gagal', message: e.response?.data?.error || 'Gagal download ulang media' })
+  } finally {
+    const copy = { ...retryingMedia.value }
+    delete copy[msg.id]
+    retryingMedia.value = copy
+  }
 }
 // v0.14.4 — toast + state popover peserta grup
 const toast = useToastStore()

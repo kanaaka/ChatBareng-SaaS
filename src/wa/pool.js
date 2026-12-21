@@ -2776,6 +2776,7 @@ async function processIncomingMessage(tenantId, msg, meta = {}) {
   let mediaPath = null
   let mediaMime = null
   let mediaSize = null
+  let mediaMissing = false
   let effectiveText = text
   if (mediaType) {
     // v4.6.23 — video note (ptv) tidak bisa ditemukan lewat template
@@ -2794,16 +2795,22 @@ async function processIncomingMessage(tenantId, msg, meta = {}) {
     const sock = getSocketForTenant(tid, inboxSlot)
     if (sock) {
       try {
-        const buffer = await downloadMediaMessage(workMsg, 'buffer', {}, { logger: P({ level: 'silent' }) })
-        mediaPath = await saveMedia(buffer, getExtFromMime(mediaMime))
-        mediaSize = buffer.length
+        // v4.6.40 — retry ringan (3×) + log jelas bila tetap gagal (dulu gagal
+        // sekali → mediaPath NULL selamanya → download 404).
+        const dl = await downloadMediaWithRetry(workMsg, mediaMime, P({ level: 'silent' }))
+        mediaPath = await saveMedia(dl.buffer, getExtFromMime(mediaMime))
+        mediaSize = dl.buffer.length
+        if (dl.attempt > 1) log(tid, inboxSlot, `[v4.6.40] media download berhasil setelah ${dl.attempt} percobaan (chat=${chatId})`)
       } catch (e) {
-        logErr(tid, 'Media download error:', e.message)
+        logErr(tid, inboxSlot, 'Media download error (retry habis):', e.message)
         if (!effectiveText) effectiveText = '[Media download failed]'
       }
     } else {
-      logErr(tid, 'Media masuk tapi socket tidak tersedia — media dilewati')
+      logErr(tid, inboxSlot, 'Media masuk tapi socket tidak tersedia — media dilewati')
     }
+    // v4.6.40 — mediaType ada tapi file tidak tersimpan → tandai mediaMissing
+    // supaya FE menampilkan placeholder (bukan link download yang 404).
+    if (!mediaPath) mediaMissing = true
     if (!effectiveText) effectiveText = '[Media]'
   }
 
@@ -3048,6 +3055,7 @@ async function processIncomingMessage(tenantId, msg, meta = {}) {
       mediaType,
       mediaMime,
       mediaSize,
+      mediaMissing,
       senderName,
       waMessageId: msg.key.id,
       timestamp: dbTimestamp,
@@ -3165,6 +3173,31 @@ async function processIncomingMessage(tenantId, msg, meta = {}) {
 }
 
 /** v3.9 — preview push aman (dipakai born-assigned sebelum preview penuh dihitung). */
+// ═══ v4.6.40 — retry download media (lapor Kanaka: PDF Titania 81302 mediaPath NULL) ═══
+// Dulu: downloadMediaMessage gagal sekali → mediaPath NULL selamanya (404 saat
+// download). Sekarang: dicoba ulang maks MEDIA_RETRY_MAX kali dgn backoff ringan;
+// kalau tetap gagal → catat log jelas (logErr) + mediaMissing=true agar FE
+// menampilkan placeholder, bukan link mati.
+const MEDIA_RETRY_MAX = 3
+const MEDIA_RETRY_DELAY_MS = [1500, 4000]
+
+function sleepMs(ms) { return new Promise((r) => setTimeout(r, ms)) }
+
+async function downloadMediaWithRetry(workMsg, mediaMime, logger) {
+  let lastErr = null
+  for (let attempt = 1; attempt <= MEDIA_RETRY_MAX; attempt++) {
+    try {
+      const buffer = await downloadMediaMessage(workMsg, 'buffer', {}, { logger })
+      if (buffer && buffer.length > 0) return { buffer, attempt }
+      lastErr = new Error('empty media buffer')
+    } catch (e) {
+      lastErr = e
+    }
+    if (attempt < MEDIA_RETRY_MAX) await sleepMs(MEDIA_RETRY_DELAY_MS[attempt - 1] || 4000)
+  }
+  throw lastErr || new Error('media download failed')
+}
+
 function previewTextForPush(effectiveText, mediaType) {
   return effectiveText || (mediaType ? `[${mediaType.charAt(0).toUpperCase() + mediaType.slice(1)}]` : '[Media]')
 }
