@@ -81,12 +81,12 @@ function warnMissingMediaOnce(messageId, tenantId) {
 }
 
 // ═══ v4.6.40 — POST /api/media/:messageId/retry — coba download ulang media ═══
-// Untuk Message yang mediaPath-nya NULL (download gagal saat masuk, mis. fetch
-// failed). Catatan: Baileys downloadMediaMessage butuh `url` + `mediaKey` dari
-// payload pesan asli — payload itu TIDAK disimpan di DB (Message hanya simpan
-// metadata). Jadi retry penuh butuh ambil ulang pesan dari WA via
-// `sock.fetchMessage`/`loadMessages` (best-effort): coba resolve message asli
-// dulu; kalau tidak ada → 409 dengan pesan jelas (bukan 500).
+// v4.6.41 — retry BENERAN jalan: saat download gagal di ingest, pool.js
+// menyimpan payload minimal (url + mediaKey + directPath, terenkripsi at-rest)
+// di Message.mediaPayload. Endpoint ini decrypt payload → bangun objek pesan
+// sintetis → downloadMediaMessage → saveMedia → update DB.
+// Pesan LAMA (sebelum v4.6.41) tidak punya mediaPayload → 409 jujur: minta
+// pengirim kirim ulang file.
 router.post('/:messageId/retry', requireMediaAuth, async (req, res) => {
   try {
     const messageId = parseInt(req.params.messageId, 10)
@@ -103,44 +103,78 @@ router.post('/:messageId/retry', requireMediaAuth, async (req, res) => {
     const chat = await prisma.chat.findFirst({ where: { id: message.chatId, tenantId: tid }, select: { id: true, waJid: true, numberSlot: true } })
     if (!chat) return res.status(404).json({ error: 'Chat tidak ditemukan' })
 
-    let pool, baileys, pino
+    // v4.6.41 — payload tersimpan? Kalau tidak (pesan lama / media import) →
+    // 409 jujur seperti v4.6.40c.
+    if (!message.mediaPayload) {
+      return res.status(409).json({
+        error: 'File belum tersimpan saat masuk dan tidak ada payload media yang bisa di-download ulang. Minta pengirim mengirim ulang file.',
+        code: 'MEDIA_RETRY_UNAVAILABLE',
+      })
+    }
+
+    let payload
     try {
-      pool = require('../wa/pool')
+      const { decryptTextSafe } = require('../services/textCrypto')
+      payload = JSON.parse(decryptTextSafe(message.mediaPayload))
+    } catch (e) {
+      return res.status(409).json({
+        error: 'Payload media tersimpan tidak valid / tidak bisa dibaca. Minta pengirim mengirim ulang file.',
+        code: 'MEDIA_RETRY_UNAVAILABLE',
+      })
+    }
+    if (!payload || (!payload.url && !payload.directPath)) {
+      return res.status(409).json({
+        error: 'Payload media tidak lengkap (tidak ada url/directPath). Minta pengirim mengirim ulang file.',
+        code: 'MEDIA_RETRY_UNAVAILABLE',
+      })
+    }
+
+    let baileys, pino
+    try {
       baileys = require('@whiskeysockets/baileys')
       pino = require('pino')
     } catch (e) {
       return res.status(500).json({ error: 'Modul WA tidak tersedia' })
     }
-    const slot = Number(chat.numberSlot) || 0
-    const sock = pool.getSocketForTenant ? pool.getSocketForTenant(tid, slot) : null
-    if (!sock) return res.status(409).json({ error: 'Socket WA tidak tersedia untuk slot ini' })
 
-    // v4.6.40c — Baileys downloadMediaMessage butuh field `url` + `mediaKey` dari
-    // payload asli (tidak disimpan di DB — Message hanya simpan metadata). Tanpa
-    // payload itu, WhatsApp tidak bisa memberi ulang media lama. Endpoint ini
-    // mengembalikan 409 jujur (bukan 500) — retry penuh untuk pesan BARU tetap
-    // jalan di pool.js (retry 3× saat masuk).
-    return res.status(409).json({
-      error: 'File belum tersimpan saat masuk dan WhatsApp tidak bisa memberi ulang media lama tanpa payload asli. Minta pengirim mengirim ulang file.',
-      code: 'MEDIA_RETRY_UNAVAILABLE',
-    })
-    /* eslint-disable no-unreachable */
+    // v4.6.41 — bentuk objek pesan sintetis yang dipahami Baileys:
+    // downloadMediaMessage → extractMessageContent → imageMessage.url/mediaKey.
+    const mediaKeyBuf = payload.mediaKey ? Buffer.from(payload.mediaKey, 'base64') : undefined
+    const kindKey = {
+      image: 'imageMessage',
+      video: 'videoMessage',
+      audio: 'audioMessage',
+      document: 'documentMessage',
+      sticker: 'stickerMessage',
+    }[payload.mediaType || message.mediaType] || 'documentMessage'
+    const mediaNode = {
+      mimetype: payload.mimetype || message.mediaMime || undefined,
+      ...(payload.url ? { url: payload.url } : {}),
+      ...(payload.directPath ? { directPath: payload.directPath } : {}),
+      ...(mediaKeyBuf ? { mediaKey: mediaKeyBuf } : {}),
+      ...(payload.fileName ? { fileName: payload.fileName } : {}),
+      ...(payload.fileLength ? { fileLength: payload.fileLength } : {}),
+    }
+    const synthetic = {
+      key: { id: message.waMessageId, remoteJid: chat.waJid || '', fromMe: message.direction === 'out' },
+      message: { [kindKey]: mediaNode },
+    }
+
     let mediaPath = null, mediaSize = null
     try {
-      const buffer = await baileys.downloadMediaMessage(rawMsg, 'buffer', {}, { logger: pino({ level: 'silent' }) })
+      const buffer = await baileys.downloadMediaMessage(synthetic, 'buffer', {}, { logger: pino({ level: 'silent' }) })
+      if (!buffer || !buffer.length) return res.status(502).json({ error: 'Download ulang menghasilkan file kosong' })
       const { saveMedia } = require('../wa/media')
-      const { getExtFromMime } = pool
-      const ext = (getExtFromMime && getExtFromMime(message.mediaMime)) || 'bin'
+      const ext = getExtFromMimeFallback(message.mediaMime, payload.mediaType)
       mediaPath = await saveMedia(buffer, ext)
       mediaSize = buffer.length
     } catch (e) {
       console.error('[Media retry] download gagal:', e.message)
       return res.status(502).json({ error: 'Gagal download ulang dari WhatsApp: ' + (e.message || 'unknown') })
     }
-    if (!mediaPath) return res.status(502).json({ error: 'Download ulang menghasilkan file kosong' })
     await prisma.message.update({
       where: { id: message.id },
-      data: { mediaPath, mediaSize, mediaMissing: false },
+      data: { mediaPath, mediaSize, mediaMissing: false, mediaDownloadFailed: false, mediaPayload: null },
     })
     console.log(`[Media retry] message=${message.id} → ${mediaPath} (${mediaSize} B)`)
     return res.json({ ok: true, mediaPath, mediaSize })
@@ -149,6 +183,22 @@ router.post('/:messageId/retry', requireMediaAuth, async (req, res) => {
     res.status(500).json({ error: 'Internal server error' })
   }
 })
+
+// v4.6.41 — ext fallback lokal (tanpa import pool utk hindari circular).
+function getExtFromMimeFallback(mime, mediaType) {
+  const map = {
+    'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp',
+    'video/mp4': 'mp4', 'audio/mpeg': 'mp3', 'audio/ogg': 'ogg',
+    'application/pdf': 'pdf',
+  }
+  if (mime && map[mime]) return map[mime]
+  const t = String(mediaType || '').toLowerCase()
+  if (t === 'image') return 'jpg'
+  if (t === 'video') return 'mp4'
+  if (t === 'audio') return 'ogg'
+  if (t === 'sticker') return 'webp'
+  return 'bin'
+}
 
 // GET /api/media/:messageId — serve decrypted media
 router.get('/:messageId', requireMediaAuth, async (req, res) => {

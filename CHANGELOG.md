@@ -1,3 +1,49 @@
+# v4.6.41 — Media gagal diunduh: label beda dari media import + payload tersimpan → retry beneran — 2026-12-26
+
+Lapor Kanaka (screenshot): chat Hafran (6281395012426, tenant Parahita) 10:31 —
+2 gambar masuk tapi bubble abu-abu "Media tidak tersedia (tidak ikut saat import)".
+Data: `Message 84842/84843` `mediaType=image`, `mediaMissing=1`, `mediaPath NULL`,
+SystemLog `[WA:tenant-1:slot-1] Media download error (retry habis): fetch failed`.
+Label itu SALAH: media masuk normal tapi **gagal diunduh** (bukan import tanpa binary).
+
+## Perubahan
+- **`prisma/schema.prisma`** — ADDITIVE 2 kolom `Message`:
+  - `mediaDownloadFailed Boolean @default(false)` — true = media masuk WA tapi download
+    gagal saat ingest (fetch failed / socket tidak tersedia). Beda dari `mediaMissing`.
+  - `mediaPayload String?` — JSON minimal (`url`, `mediaKey`, `directPath`, `mimetype`,
+    `mediaType`, `fileName`, `fileLength`) TERENKRIPSI at-rest (encryptText). Disimpan
+    HANYA saat download gagal; dikosongkan setelah retry berhasil.
+  - migration `2026122600000000_v4641_media_download_failed` (ALTER TABLE ADD COLUMN ×2).
+- **`src/wa/pool.js`**:
+  - `buildMediaPayload(mediaMsg, mediaType, mediaMime)` — ambil field minimal dari
+    payload pesan asli (mediaKey di-base64).
+  - Gagal download (retry habis) / socket tidak tersedia → `mediaDownloadFailed=true`
+    + `mediaPayload` terenkripsi; `mediaMissing` TIDAK di-set (dulu true).
+  - Payload disimpan di CREATE Message 1:1; diteruskan ke jalur grup.
+  - `buildBroadcastPayload` menghapus `mediaPayload` (tidak pernah ke FE lewat socket).
+- **`src/routes/media.js`** — `POST /api/media/:messageId/retry` kini BENERAN download:
+  decrypt `mediaPayload` → objek pesan sintetis Baileys (`{key, message:{imageMessage:
+  {url, mediaKey, directPath, mimetype}}}`) → `downloadMediaMessage` → `saveMedia` →
+  update `mediaPath, mediaSize, mediaMissing=false, mediaDownloadFailed=false,
+  mediaPayload=null`. Tanpa payload (pesan lama) → tetap 409 `MEDIA_RETRY_UNAVAILABLE`.
+- **`src/routes/chats.js`** — `delete m.mediaPayload` pada GET messages + search
+  (jangan bocorkan mediaKey ke FE).
+- **`src/services/groups.js`** — teruskan `mediaMissing`, `mediaDownloadFailed`,
+  `mediaPayload` ke row pesan grup (label FE sama untuk 1:1 & grup).
+- **FE `ChatDetail.vue`** — label beda:
+  - `mediaMissing` → tetap "Media tidak tersedia (tidak ikut saat import)".
+  - `mediaDownloadFailed` → "Media gagal diunduh saat masuk (jaringan) — bisa dicoba lagi"
+    + tombol **🔄 Coba download ulang** (`retryMedia(msg)` → `POST /api/media/:id/retry`,
+    update in-place + toast).
+- **`tests/v4641-media-download-failed.test.js`** (6 kasus) — total 91 pass (15 file).
+  `tests/v4640-media-retry.test.js` disesuaikan (mediaMissing tidak lagi di-set saat
+  download gagal).
+
+## Catatan
+- Media yang sudah terlanjur `mediaMissing=1` (sebelum v4.6.41, mis. msg 84842/84843)
+  tetap tidak punya `mediaPayload` → retry 409 → minta pengirim kirim ulang.
+- Retry hanya mungkin untuk pesan BARU (setelah v4.6.41) yang gagal diunduh.
+
 # v4.6.40 — Media download gagal → retry + mediaMissing + endpoint retry + backfill — 2026-12-21
 
 Lapor Kanaka: PDF Titania (msg 81302, tenant 1, slot-1, chat 13538) gagal di-download

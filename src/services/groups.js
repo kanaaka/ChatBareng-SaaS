@@ -1128,7 +1128,7 @@ async function assignPic(user, tenantId, chatId, picUserIdRaw) {
 // ═══════════════════════════════════════════════════════════════════════
 async function handleIncomingGroupMessage(tenantId, msg, ctx) {
   try {
-    const { text, mediaType, mediaPath, mediaMime, mediaSize, dbTimestamp, senderName, quoteCols } = ctx
+    const { text, mediaType, mediaPath, mediaMime, mediaSize, mediaMissing, mediaDownloadFailed, mediaPayload, dbTimestamp, senderName, quoteCols } = ctx
     let chat = ctx.chatRow
     // v3.9.2 K1-A — grup = 1 baris (TIDAK per-slot): findFirst by (tenantId, waJid).
     if (!chat) chat = await prisma.chat.findFirst({ where: { tenantId, waJid: ctx.waJid }, orderBy: { id: 'asc' } })
@@ -1169,6 +1169,11 @@ async function handleIncomingGroupMessage(tenantId, msg, ctx) {
         mediaType,
         mediaMime,
         mediaSize,
+        // v4.6.41 — teruskan status media (gagal unduh vs tidak tersedia) ke grup
+        // supaya label FE sama untuk chat 1:1 & grup.
+        ...(typeof mediaMissing === 'boolean' ? { mediaMissing } : {}),
+        ...(typeof mediaDownloadFailed === 'boolean' ? { mediaDownloadFailed } : {}),
+        mediaPayload: mediaPayload || null,
         senderName: senderName || (fromMe ? 'me' : 'Unknown'),
         waMessageId: msg.key?.id || null,
         timestamp: dbTimestamp,

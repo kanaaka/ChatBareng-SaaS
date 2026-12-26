@@ -320,6 +320,15 @@ model Message {
   // (media hasil import history server lama tidak ikut binary). Dipakai FE utk
   // render placeholder & backend utk 404 ringan tanpa baca disk.
   mediaMissing         Boolean           @default(false)
+  // v4.6.41 — ADDITIVE: true = media masuk WA tapi DOWNLOAD GAGAL saat ingest
+  // (fetch failed / socket tidak tersedia). Beda dari mediaMissing (import tanpa
+  // binary) → FE bisa bedakan label + tampilkan tombol "Coba download ulang".
+  mediaDownloadFailed  Boolean           @default(false)
+  // v4.6.41 — ADDITIVE: payload minimal media (JSON terenkripsi at-rest:
+  // {url, mediaKey, directPath, mimetype, mediaType}) utk retry download tanpa
+  // minta pengirim kirim ulang. Disimpan HANYA saat download gagal; dikosongkan
+  // (NULL) setelah retry berhasil.
+  mediaPayload         String?
   mediaType            String?
   mediaMime            String?
   mediaSize            Int?

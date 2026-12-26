@@ -1188,6 +1188,13 @@ router.get('/:id', ...rt, async (req, res) => {
     decMessagesInPlace(messages)
     decChatPreview(chat)
 
+    // v4.6.41 — jangan kirim mediaPayload mentah ke FE (berisi mediaKey — kunci
+    // dekripsi media WA). FE cuma butuh mediaDownloadFailed; payload tetap di
+    // server utk endpoint retry.
+    for (const m of messages) {
+      if (m && 'mediaPayload' in m) delete m.mediaPayload
+    }
+
     // v3.9.14 — quoted shape per message (null bila tanpa quote; snippet-only bila asal purged);
     // kolom quoted mentah di-strip dari payload (ciphertext cuma di DB)
     for (const m of messages) {
@@ -2151,6 +2158,8 @@ router.get('/:id/search', ...rt, async (req, res) => {
       messages.push(msg)
       if (messages.length >= 50) break
     }
+    // v4.6.41 — jangan bocorkan mediaPayload (mediaKey) ke FE pada hasil search.
+    for (const m of messages) { if (m && 'mediaPayload' in m) delete m.mediaPayload }
 
     res.json({ messages: messages.reverse(), total: messages.length })
   } catch (e) {

@@ -18,7 +18,10 @@ test('pool: retry download media (3× dgn backoff) + mediaMissing saat gagal', (
   assert.match(src, /const MEDIA_RETRY_MAX = 3/)
   assert.match(src, /async function downloadMediaWithRetry\(/)
   assert.match(src, /downloadMediaWithRetry\(workMsg/)
-  assert.match(src, /if \(!mediaPath\) mediaMissing = true/)
+  // v4.6.41 — mediaMissing kini TIDAK di-set untuk media yang gagal diunduh
+  // (mediaDownloadFailed): mediaMissing hanya untuk media import tanpa binary.
+  assert.match(src, /if \(!mediaPath\) \{/)
+  assert.match(src, /if \(mediaDownloadFailed\) mediaMissing = false/)
   assert.match(src, /mediaMissing,/)
   assert.match(src, /Media download error \(retry habis\):/)
 })

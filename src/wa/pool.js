@@ -2431,6 +2431,8 @@ async function buildBroadcastPayload(dbMsg) {
   delete payload.quotedParticipantJid
   delete payload.quotedSnippet
   delete payload.quotedType
+  // v4.6.41 — payload media (mediaKey) JANGAN pernah ke FE lewat socket.
+  delete payload.mediaPayload
   payload.quoted = await buildQuotedShape(dbMsg)
   return payload
 }
@@ -2777,6 +2779,11 @@ async function processIncomingMessage(tenantId, msg, meta = {}) {
   let mediaMime = null
   let mediaSize = null
   let mediaMissing = false
+  // v4.6.41 — beda dari mediaMissing: media masuk tapi download gagal → simpan
+  // payload minimal (url/mediaKey/directPath) supaya bisa di-download ulang
+  // belakangan tanpa minta pengirim kirim ulang.
+  let mediaDownloadFailed = false
+  let mediaPayload = null
   let effectiveText = text
   if (mediaType) {
     // v4.6.23 — video note (ptv) tidak bisa ditemukan lewat template
@@ -2803,14 +2810,26 @@ async function processIncomingMessage(tenantId, msg, meta = {}) {
         if (dl.attempt > 1) log(tid, inboxSlot, `[v4.6.40] media download berhasil setelah ${dl.attempt} percobaan (chat=${chatId})`)
       } catch (e) {
         logErr(tid, inboxSlot, 'Media download error (retry habis):', e.message)
+        // v4.6.41 — tandai BEDA dari mediaMissing (import): ini media yang
+        // MASUK normal tapi gagal diunduh. Simpan payload minimal supaya bisa
+        // di-retry tanpa minta pengirim kirim ulang.
+        mediaDownloadFailed = true
+        mediaPayload = buildMediaPayload(mediaMsg, mediaType, mediaMime)
         if (!effectiveText) effectiveText = '[Media download failed]'
       }
     } else {
       logErr(tid, inboxSlot, 'Media masuk tapi socket tidak tersedia — media dilewati')
+      mediaDownloadFailed = true
+      mediaPayload = buildMediaPayload(mediaMsg, mediaType, mediaMime)
     }
     // v4.6.40 — mediaType ada tapi file tidak tersimpan → tandai mediaMissing
     // supaya FE menampilkan placeholder (bukan link download yang 404).
-    if (!mediaPath) mediaMissing = true
+    // v4.6.41 — media yang GAGAL DIUNDUH ditandai terpisah (mediaDownloadFailed),
+    // BUKAN mediaMissing: label FE beda dan bisa ditawarkan "Coba download ulang".
+    if (!mediaPath) {
+      if (mediaDownloadFailed) mediaMissing = false
+      else mediaMissing = true
+    }
     if (!effectiveText) effectiveText = '[Media]'
   }
 
@@ -2825,7 +2844,7 @@ async function processIncomingMessage(tenantId, msg, meta = {}) {
   if (chatId.endsWith('@g.us')) {
     try {
       const groupsSvc = require('../services/groups')
-      await groupsSvc.handleIncomingGroupMessage(tid, msg, { waJid: chatId, text: effectiveText || null, mediaType, mediaPath, mediaMime, mediaSize, dbTimestamp, senderName, numberSlot: inboxSlot, quoteCols })
+      await groupsSvc.handleIncomingGroupMessage(tid, msg, { waJid: chatId, text: effectiveText || null, mediaType, mediaPath, mediaMime, mediaSize, mediaMissing, mediaDownloadFailed, mediaPayload, dbTimestamp, senderName, numberSlot: inboxSlot, quoteCols })
     } catch (e) {
       console.error('[WA] Group message handler error (non-fatal):', e.message)
     }
@@ -3056,6 +3075,10 @@ async function processIncomingMessage(tenantId, msg, meta = {}) {
       mediaMime,
       mediaSize,
       mediaMissing,
+      mediaDownloadFailed,
+      // v4.6.41 — payload dikosongkan setelah sukses; kalau gagal, simpan
+      // terenkripsi at-rest (berisi mediaKey — kunci dekripsi media WA).
+      mediaPayload: mediaPayload ? encryptText(mediaPayload) : null,
       senderName,
       waMessageId: msg.key.id,
       timestamp: dbTimestamp,
@@ -3180,6 +3203,26 @@ async function processIncomingMessage(tenantId, msg, meta = {}) {
 // menampilkan placeholder, bukan link mati.
 const MEDIA_RETRY_MAX = 3
 const MEDIA_RETRY_DELAY_MS = [1500, 4000]
+
+// v4.6.41 — payload minimal media untuk retry download (url + mediaKey +
+// directPath + mimetype). JSON string; disimpan di Message.mediaPayload HANYA
+// saat download gagal. Nilai ini kunci dekripsi media WA — dienkripsi at-rest
+// oleh encryptText sebelum masuk DB (lihat persist di bawah).
+function buildMediaPayload(mediaMsg, mediaType, mediaMime) {
+  try {
+    if (!mediaMsg || typeof mediaMsg !== 'object') return null
+    const out = {}
+    if (mediaMsg.url) out.url = String(mediaMsg.url)
+    if (mediaMsg.mediaKey) out.mediaKey = Buffer.from(mediaMsg.mediaKey).toString('base64')
+    if (mediaMsg.directPath) out.directPath = String(mediaMsg.directPath)
+    if (mediaMime) out.mimetype = String(mediaMime)
+    if (mediaType) out.mediaType = String(mediaType)
+    if (mediaMsg.fileName) out.fileName = String(mediaMsg.fileName)
+    if (mediaMsg.fileLength) out.fileLength = Number(mediaMsg.fileLength)
+    if (!out.url && !out.directPath) return null
+    return JSON.stringify(out)
+  } catch { return null }
+}
 
 function sleepMs(ms) { return new Promise((r) => setTimeout(r, ms)) }
 

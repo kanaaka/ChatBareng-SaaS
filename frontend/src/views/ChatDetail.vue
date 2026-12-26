@@ -487,6 +487,21 @@
           <span aria-hidden="true">🖼</span>
           <span>Media tidak tersedia (tidak ikut saat import)</span>
         </div>
+        <!-- v4.6.41 — media MASUK tapi gagal diunduh (fetch failed) → beda label +
+             tombol coba-download-ulang (payload tersimpan → retry beneran jalan). -->
+        <div v-else-if="msg.mediaDownloadFailed" class="mb-1 flex flex-col gap-1">
+          <div class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-amber-50 text-amber-700 border border-amber-200 text-xs italic">
+            <span aria-hidden="true">🖼</span>
+            <span>Media gagal diunduh saat masuk (jaringan) — bisa dicoba lagi</span>
+          </div>
+          <span
+            v-if="!msg.mediaPath"
+            class="inline-flex items-center gap-1 px-2 py-1 rounded bg-white text-amber-700 border border-amber-200 text-xs cursor-pointer select-none hover:bg-amber-50 active:bg-amber-100 w-fit"
+            :class="{ 'opacity-50 pointer-events-none': msg._retrying }"
+            @click.stop="retryMedia(msg)"
+          >{{ msg._retrying ? '⏳ Mencoba…' : '🔄 Coba download ulang' }}</span>
+          <span v-else class="text-xs text-gray-500">✅ sudah tersimpan</span>
+        </div>
         <div v-else-if="msg.mediaType === 'image'" class="mb-1 relative group">
           <img :src="mediaUrl(msg)" alt="image"
             class="rounded-lg max-w-full w-[300px] h-auto cursor-pointer"
@@ -1003,6 +1018,40 @@ function downloadMedia(msg) {
   document.body.appendChild(a)
   a.click()
   a.remove()
+}
+
+// v4.6.41 — retry download media yang gagal saat masuk (payload tersimpan).
+// Update msg in-place supaya bubble langsung berubah jadi gambar tanpa reload.
+async function retryMedia(msg) {
+  if (!msg || msg._retrying) return
+  msg._retrying = true
+  try {
+    const api = groupsClient(auth.token)
+    const res = await api.post(`/api/media/${msg.id}/retry`)
+    const data = res.data || {}
+    if (data.ok) {
+      if (data.mediaPath) msg.mediaPath = data.mediaPath
+      if (data.mediaSize) msg.mediaSize = data.mediaSize
+      msg.mediaDownloadFailed = false
+      msg.mediaMissing = false
+      toast.show({ icon: '✅', title: 'Media berhasil diunduh ulang' })
+    } else {
+      toast.show({ icon: '⚠️', title: 'Gagal mengunduh ulang', message: data.error || 'Coba lagi nanti.' })
+    }
+  } catch (e) {
+    const st = e?.response?.status
+    const code = e?.response?.data?.code
+    const err = e?.response?.data?.error
+    toast.show({
+      icon: '⚠️',
+      title: 'Gagal mengunduh ulang',
+      message: code === 'MEDIA_RETRY_UNAVAILABLE'
+        ? (err || 'Media lama tidak bisa diunduh ulang — minta pengirim kirim ulang file.')
+        : (err || `Coba lagi nanti (${st || 'jaringan'}).`),
+    })
+  } finally {
+    msg._retrying = false
+  }
 }
 // v0.14.4 — toast + state popover peserta grup
 const toast = useToastStore()
