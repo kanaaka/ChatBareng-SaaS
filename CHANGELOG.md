@@ -1,3 +1,28 @@
+# v4.6.45 — Redaksi data pribadi di CHANGELOG + aturan kontribusi (repo publik) — 2026-12-30
+
+Repo ini publik; beberapa entri CHANGELOG lama memuat data pribadi (nama
+pelanggan/tenant, nomor HP, JID, message id, potongan API key). Semua
+diredaksi — nomor dimasking (`6281****426`), nama → netral (`pelanggan`,
+`tenant A`), JID → `****@…`, message id → `***`, API key → `cbk_live_***`.
+
+## Perubahan
+- **CHANGELOG.md** — redaksi PII di seluruh entri (63 baris terdampak).
+- **CONTRIBUTING.md** (BARU) — aturan: jangan tulis nama tenant/pelanggan,
+  nomor HP, JID, message id, API key di commit message / CHANGELOG / release
+  notes / nama branch / nama file; contoh penulisan yang benar; checklist
+  sebelum push.
+- **README.md** — tautan ke CONTRIBUTING.md.
+- **`scripts/pii-guard.cjs`** (BARU) — scan cepat CHANGELOG/README/commit
+  message/staged diff untuk pola PII; exit 1 kalau ada.
+  `node scripts/pii-guard.cjs --msg "…"` / `--staged` / `--range=a..b`.
+- **`tests/v4645-pii-guard.test.js`** (3 kasus) — CHANGELOG bebas nomor HP/JID/
+  API key; CONTRIBUTING ada; script guard ada.
+
+## Catatan
+- Commit lama di history git **masih** menyimpan versi lama CHANGELOG — redaksi
+  ini hanya di commit baru (tanpa rewrite history). Kalau perlu bersih total di
+  history → rewrite (terpisah, butuh koordinasi VPS).
+
 # v4.6.44 — FIX AKAR: await buildBroadcastPayload — pesan masuk 1:1 realtime tidak pernah sampai ke chat area — 2026-12-30
 
 Lapor Kanaka (lanjutan): chat list langsung benar, tapi bubble chat area tidak
@@ -88,7 +113,7 @@ lalu balik → baru benar. (2) attach file hanya bisa 1 file, mau bisa multi.
 - **`tests/v4642-chat-race-multiattach.test.js`** (3 kasus) — total 94 pass.
 # v4.6.41 — Media gagal diunduh: label beda dari media import + payload tersimpan → retry beneran — 2026-12-26
 
-Lapor Kanaka (screenshot): chat Hafran (6281395012426, tenant Parahita) 10:31 —
+Lapor Kanaka (screenshot): chat pelanggan (6281****426, tenant A) 10:31 —
 2 gambar masuk tapi bubble abu-abu "Media tidak tersedia (tidak ikut saat import)".
 Data: `Message 84842/84843` `mediaType=image`, `mediaMissing=1`, `mediaPath NULL`,
 SystemLog `[WA:tenant-1:slot-1] Media download error (retry habis): fetch failed`.
@@ -134,7 +159,7 @@ Label itu SALAH: media masuk normal tapi **gagal diunduh** (bukan import tanpa b
 
 # v4.6.40 — Media download gagal → retry + mediaMissing + endpoint retry + backfill — 2026-12-21
 
-Lapor Kanaka: PDF Titania (msg 81302, tenant 1, slot-1, chat 13538) gagal di-download
+Lapor Kanaka: PDF pelanggan (msg 81302, tenant 1, slot-1, chat 13538) gagal di-download
 — Chrome "File wasn't available on site" (`81302.json`). Data: `mediaType=document`,
 `mediaMime=application/pdf`, tapi **`mediaPath` NULL** → `GET /api/media/81302` 404
 `Media not found`. Saat masuk ada `[WA:tenant-1] fetch failed` di SystemLog
@@ -173,7 +198,7 @@ video 1) dari 8.132 media — tersebar sejak Nov.
 
 Ide Kanaka: akun **Cabang (relay)** punya pengaturan sapaan sendiri — setelah pelanggan
 memilih cabang lewat Menu Gateway, chat masuk Mine cabang itu dan langsung disapa
-("Halo, kami Mazaya Mulyosari..."). Hanya berlaku untuk **auto-assign via Gateway**;
+("Halo, kami tenant-B cabang-tujuan..."). Hanya berlaku untuk **auto-assign via Gateway**;
 transfer/assign manual TIDAK memicu sapaan (otomatis bypass).
 
 ## Keputusan desain (Kanaka 2026-12-18)
@@ -213,8 +238,8 @@ transfer/assign manual TIDAK memicu sapaan (otomatis bypass).
 
 # v4.6.38 — Auto-assign agent via Menu Gateway (opsi menu → agent / Cabang) — 2026-12-18
 
-Permintaan Kanaka: menu gateway bisa memilih **agent tujuan** per opsi; kasus Mazaya
-(2 cabang) — pelanggan memilih "Cabang Mulyosari" → chat langsung dipegang akun
+Permintaan Kanaka: menu gateway bisa memilih **agent tujuan** per opsi; kasus tenant-B
+(2 cabang) — pelanggan memilih "Cabang cabang-tujuan" → chat langsung dipegang akun
 Cabang itu, tidak pernah masuk antrean umum. Semua rule lama TIDAK diubah
 (`/take-next`, transfer, role Cabang, aturan relay online).
 
@@ -272,7 +297,7 @@ Test: `tests/v4637-media-missing.test.js` (5 kasus) — total 68 pass.
 
 ## v4.6.36 — FIX: balasan ke chat hasil import tidak terkirim (waJid angka polos)
 
-Laporan Kanaka (tenant Mazaya): balasan teks/gambar/dokumen dari ChatBareng tidak
+Laporan Kanaka (tenant B): balasan teks/gambar/dokumen dari ChatBareng tidak
 sampai ke HP; setelah chat+kontak dihapus lalu chat baru jalan normal.
 
 **Akar masalah.** Import history dari server lama menyimpan `Chat.waJid` berupa
@@ -595,7 +620,7 @@ termasuk bentuk bersarang dan memastikan REVOKE tetap ditolak.
 
 # v4.6.22 — stream:error `ack class=status` bukan gangguan sesi + detektor dekripsi disambungkan — 2026-12-07
 
-**Latar.** Tenant Parahita melaporkan nomor Slot-1 "kadang tidak sinkron": status di
+**Latar.** Tenant tenant-A melaporkan nomor Slot-1 "kadang tidak sinkron": status di
 aplikasi **Connected**, di HP **Active**, tapi pesan baru tidak masuk sama sekali
 (walau pagi hari masih ada yang masuk). Pemeriksaan log produksi menemukan penyebab
 yang bisa diukur, bukan dugaan.
@@ -1413,7 +1438,7 @@ nomor final diputuskan saat ship.
 
 **Fitur B (BE+FE):** `GET /api/contacts` + param `?numberSlot=0|1|2|all` (filter via chat.numberSlot, kontak tanpa chat = hanya muncul di 'all' — import/manual tetap reachable; invalid → 400) + `chat.numberSlot` ke-expose di payload kontak (`contactToJson` + `chatInclude` numberSlot:true). FE: chip filter kedua "📱 Semua nomor | {custom label} | {custom label}" (label dari GET /api/wa/status — fallback "Slot N"; HANYA jika tenant punya >1 slot; fetch gagal fail-safe → chip tidak muncul) + **badge nomor asal per kontak**: mobile kartu (chip abu-abu di atas badge sumber) + desktop kolom Nomor (baris kecil abu-abu) — menjawab "kontak ini disave dari nomor yang mana" dalam sekali lihat.
 
-**Deploy:** FE build 2x → final **index-BT0YQ-lO.js**; BE contacts.js (syntax OK) → **restart by-PID 89295→ baru** (backend changed, pattern v4.1.4) — prod health 200 + serving bundle baru. **QA Chrome CDP copy-DB :5099 (tenant 10 Parahita = 2 slot berlabel asli) — 16/16 PASS:** API filter slot0=69/slot1=129 vs all=200 (salah-slot=0), invalid 9/-1→400; mobile tag row dir=column + nama "Berbicara" w=60px FULL terbaca; chips tampil dgn label asli tenant ("Semua nomor | Klinik Laboratorium Parahita 168 | Parahita Diagnostic 26888 130") + klik slot-1 → "129 kontak ditemukan"; badge custom label di kartu mobile & tabel desktop; regressi e2e-v4121 **61/61 PASS** di copy-DB terpisah. Screenshot v4112-*.png. Tag `v4.1.12`.
+**Deploy:** FE build 2x → final **index-BT0YQ-lO.js**; BE contacts.js (syntax OK) → **restart by-PID 89295→ baru** (backend changed, pattern v4.1.4) — prod health 200 + serving bundle baru. **QA Chrome CDP copy-DB :5099 (tenant 10 tenant-A = 2 slot berlabel asli) — 16/16 PASS:** API filter slot0=69/slot1=129 vs all=200 (salah-slot=0), invalid 9/-1→400; mobile tag row dir=column + nama "contoh-label" w=60px FULL terbaca; chips tampil dgn label asli tenant ("Semua nomor | Klinik Contoh A 168 | Klinik Contoh B 26888 130") + klik slot-1 → "129 kontak ditemukan"; badge custom label di kartu mobile & tabel desktop; regressi e2e-v4121 **61/61 PASS** di copy-DB terpisah. Screenshot v4112-*.png. Tag `v4.1.12`.
 
 ---
 
@@ -1449,7 +1474,7 @@ nomor final diputuskan saat ship.
 
 # v4.1.6 — 2026-09-29 (HOTFIX: konsistensi menu admin — grid launcher vs sidebar dgn plan gating)
 
-**Laporan Kanaka 09:28 2026-09-29:** (1) tenant Womba Clinic (Lite) lihat kartu grid launcher yang fiturnya OFF di plan-nya (gak bisa diakses, cuma dead card), (2) tenant Parahita gak lihat kartu **ChatBareng AI** di grid mobile — fitur unreachable via launcher. **Bug 1:** grid launcher `Admin.vue` = array statis TANPA plan gating — sidebar sudah difilter `hasFeature()` sejak v3.4, grid tidak pernah ikut. **Bug 2:** v4.0.0 menambah ChatBareng AI hanya di sidebar `AdminShell.vue`, kartu grid kelewat sejak itu. **Fix (FE-only, 0 backend 0 migration):** `Admin.vue` + feature key di 7 kartu ber-plan (analytics, blast, historyExport, menuGateway, csat, gdriveBackup, apiAccess — disamakan dgn sidebar v3.4) + filter `hasFeature()` + kartu **🤖 ChatBareng AI** (TANPA gate — keputusan v4.0.0 dipertahankan: semua admin lihat, 403 ramah/upsell server-side) + label CSAT Survey selaras. `AdminShell.vue` (bonus): settings search ikut plan gating (7 entri ber-plan + filter di hasil) + **BUG BARU KETAHUAN QA:** dropdown search cuma kebuka via focus-when-filled/ArrowDown — ngetik dari input kosong gak memunculkan hasil → baru `onSearchInput()` buka dropdown live saat mengetik + reset index. Build 2x: index-CZGVSZvq.js → **index-C82YG_jS.js** (final, served prod 5047, Admin chunk Admin-D3SZZCRB.js). **QA:** visual harness Chrome 18801 via CDP, copy-DB :5099 (prod gak disentuh) — **8/8 PASS** (Womba Lite: grid 8 kartu == sidebar + search "analytics" kosong; Parahita: 14 kartu == sidebar + search ketemu Analytics; desktop + mobile 390px, screenshot bukti v416-qa-womba-mobile.png + v416-qa-parahita-mobile.png) + regresi e2e-v4121 **61/61 PASS** di copy-DB terpisah. Simulasi gating pakai data plan asli DB prod (TenantPlan 8/10/11) — Womba lite = 7 fitur OFF semuanya. Server QA 5099 di-kill, port dibebaskan.
+**Laporan Kanaka 09:28 2026-09-29:** (1) klinik C (Lite) lihat kartu grid launcher yang fiturnya OFF di plan-nya (gak bisa diakses, cuma dead card), (2) tenant A gak lihat kartu **ChatBareng AI** di grid mobile — fitur unreachable via launcher. **Bug 1:** grid launcher `Admin.vue` = array statis TANPA plan gating — sidebar sudah difilter `hasFeature()` sejak v3.4, grid tidak pernah ikut. **Bug 2:** v4.0.0 menambah ChatBareng AI hanya di sidebar `AdminShell.vue`, kartu grid kelewat sejak itu. **Fix (FE-only, 0 backend 0 migration):** `Admin.vue` + feature key di 7 kartu ber-plan (analytics, blast, historyExport, menuGateway, csat, gdriveBackup, apiAccess — disamakan dgn sidebar v3.4) + filter `hasFeature()` + kartu **🤖 ChatBareng AI** (TANPA gate — keputusan v4.0.0 dipertahankan: semua admin lihat, 403 ramah/upsell server-side) + label CSAT Survey selaras. `AdminShell.vue` (bonus): settings search ikut plan gating (7 entri ber-plan + filter di hasil) + **BUG BARU KETAHUAN QA:** dropdown search cuma kebuka via focus-when-filled/ArrowDown — ngetik dari input kosong gak memunculkan hasil → baru `onSearchInput()` buka dropdown live saat mengetik + reset index. Build 2x: index-CZGVSZvq.js → **index-C82YG_jS.js** (final, served prod 5047, Admin chunk Admin-D3SZZCRB.js). **QA:** visual harness Chrome 18801 via CDP, copy-DB :5099 (prod gak disentuh) — **8/8 PASS** (tenant C Lite: grid 8 kartu == sidebar + search "analytics" kosong; tenant-A: 14 kartu == sidebar + search ketemu Analytics; desktop + mobile 390px, screenshot bukti v416-qa-tenantC-mobile.png + v416-qa-tenantA-mobile.png) + regresi e2e-v4121 **61/61 PASS** di copy-DB terpisah. Simulasi gating pakai data plan asli DB prod (TenantPlan 8/10/11) — tenant-C lite = 7 fitur OFF semuanya. Server QA 5099 di-kill, port dibebaskan.
 
 ---
 
@@ -1485,7 +1510,7 @@ nomor final diputuskan saat ship.
 
 # v4.1.2.1 — HOTFIX: CB-AI per-slot config merge + "End of AI Replies" (GO Kanaka 2026-09-27 00:19 — "Okee coba di fix ya" + desain field End of AI Replies)
 
-**Request:** Dua akar masalah QA Kanaka 19:07–19:08: (1) **setting CB-AI nyasar** — toggle di kartu CB-AI (PUT `/ai-knowledge/config`) selalu nulis row SHARED, tapi runtime per-slot pilih row slot dulu → slot-1 Parahita kebaca `cbaiDisclaimer=0` stale + `greetMode` ke-clobber `text` pas save Auto Reply 19:08:55 (D4 data fix = tugas PARENT saat deploy: `UPDATE AutoReplyConfig SET greetMode='cbai' WHERE tenantId=10 AND numberSlot=1;`); (2) **teks limit-habis mau jadi field editable tenant** "End of AI Replies". Spec `docs/spec-v4.1.2.1-cbai-endtext-merge.md` — D1–D3 terkunci (GO 00:19). Base v4.1.2 (7162367); prinsip terkunci: fallback deterministik tidak disentuh, shared MENANG utk field CB-AI, trigger tetap per-slot.
+**Request:** Dua akar masalah QA Kanaka 19:07–19:08: (1) **setting CB-AI nyasar** — toggle di kartu CB-AI (PUT `/ai-knowledge/config`) selalu nulis row SHARED, tapi runtime per-slot pilih row slot dulu → slot-1 tenant-A kebaca `cbaiDisclaimer=0` stale + `greetMode` ke-clobber `text` pas save Auto Reply 19:08:55 (D4 data fix = tugas PARENT saat deploy: `UPDATE AutoReplyConfig SET greetMode='cbai' WHERE tenantId=10 AND numberSlot=1;`); (2) **teks limit-habis mau jadi field editable tenant** "End of AI Replies". Spec `docs/spec-v4.1.2.1-cbai-endtext-merge.md` — D1–D3 terkunci (GO 00:19). Base v4.1.2 (7162367); prinsip terkunci: fallback deterministik tidak disentuh, shared MENANG utk field CB-AI, trigger tetap per-slot.
 
 **Migration (SATU, additive murni — 1 ADD COLUMN AutoReplyConfig, 0 DROP):** `prisma/migrations/2026092700300000_cbai_end_text/migration.sql` — `cbaiEndText` TEXT NULL. NULL/kosong = template bawaan `DEFAULT_CBAI_END_TEXT` (perilaku v4.1.2 persis — rollback aman). Copy-DB E2E: python sqlite3 backup + apply SQL manual + bookkeeping `_prisma_migrations` checksum `107ef82be486…` (pola proven v3.9.x–v4.1.2) — di-apply SEBELUM e2e (lesson v4.1.1). Schema.prisma sinkron 1:1 (format+validate+generate OK).
 
@@ -1518,7 +1543,7 @@ nomor final diputuskan saat ship.
 
 **Migration (SATU, additive murni — 3 ADD COLUMN AutoReplyConfig + 1 ADD COLUMN Chat, 0 DROP):** `prisma/migrations/2026092617000000_cbai_upsell_disclaimer_handoff/migration.sql` — `cbaiUpsellEnabled` BOOLEAN NOT NULL DEFAULT false, `cbaiUpsellDocId` INTEGER (FK AiKnowledgeDoc ON DELETE SET NULL — doc dihapus → degrade senyap, bukan error), `cbaiDisclaimer` BOOLEAN NOT NULL DEFAULT false, `Chat.lastHandoffNotifiedAt` DATETIME NULL. Copy-DB E2E: python sqlite3 backup + apply SQL manual + bookkeeping `_prisma_migrations` checksum `26fa7fdeae8c…` (pola proven v3.9.x–v4.1.1). Schema.prisma sinkron 1:1 (format+validate+generate OK).
 
-**Backend — handoff notice D1 (src/services/autoReply.js):** `maybeSendHandoffNotice(chat, cfg, today, limit)` — reserve gagal + in-hours → SEBELUM return bisu: cek cap `lastHandoffNotifiedAt` NULL/≥24 jam (window sama AI_WINDOW_MS) → kirim TEKS FIX via sendAutoText (bukan LLM): "Balasan oleh Agent AI dibatasi sampai {limit} pesan per chat (reset 24 jam). Chat kamu akan dibalas oleh {humanLabel}, harap ditunggu 🙏" — `{limit}` = clamp min/max, `{humanLabel}` = `cbaiHumanAgentLabel` (kosong → "agen kami", BUKAN hardcode "Parahita"). Marker `lastHandoffNotifiedAt` di-set ATOMIK (updateMany kondisi NULL/≥24h) HANYA bila kirim sukses; gagal kirim → coba lagi pesan berikutnya. TIDAK dihitung counter; TIDAK dapat disclaimer; **outside-hours TIDAK berubah** (tetap away per pesan).
+**Backend — handoff notice D1 (src/services/autoReply.js):** `maybeSendHandoffNotice(chat, cfg, today, limit)` — reserve gagal + in-hours → SEBELUM return bisu: cek cap `lastHandoffNotifiedAt` NULL/≥24 jam (window sama AI_WINDOW_MS) → kirim TEKS FIX via sendAutoText (bukan LLM): "Balasan oleh Agent AI dibatasi sampai {limit} pesan per chat (reset 24 jam). Chat kamu akan dibalas oleh {humanLabel}, harap ditunggu 🙏" — `{limit}` = clamp min/max, `{humanLabel}` = `cbaiHumanAgentLabel` (kosong → "agen kami", BUKAN hardcode "tenant-A"). Marker `lastHandoffNotifiedAt` di-set ATOMIK (updateMany kondisi NULL/≥24h) HANYA bila kirim sukses; gagal kirim → coba lagi pesan berikutnya. TIDAK dihitung counter; TIDAK dapat disclaimer; **outside-hours TIDAK berubah** (tetap away per pesan).
 
 **Backend — Upselling D2 (src/services/aiKnowledge.js):** `buildUpsellBlock(tenantId, cfg)` — docId valid (exists+tenant+active) → blok `<upsell>` TERPISAH (instruksi relevan-maks-1-2-kalimat + konten doc + anti-injection line) disuntik SETELAH `</knowledge>` SEBELUM footer; doc promo **DITARIK dari pembacaan KB umum** via `buildKnowledgeBlock(..., excludeIds)` (exclude override di akhir — promo ditarik walau ada di docIds gateway). OFF/docId invalid/hilang → **degrade senyap** (prompt tanpa `<upsell>` = PERSIS golden; FK ON DELETE SET NULL otomatis netralkan docId). Gateway classifier/keyword fast-path TIDAK dapat upsell (bukan jalur LLM).
 
@@ -1602,7 +1627,7 @@ nomor final diputuskan saat ship.
 
 # v4.0.0c — HOTFIX: WA Channel (@newsletter) dijawab Auto Reply + masuk antrean (QA Kanaka 11:57, RELEASED 12:40, USER-VERIFIED via QA CB-AI 13:35)
 
-**Bug:** postingan Channel WA milik tenant Mazaya ("Jadwal Oktober tayang…", JID `120363424886543307@newsletter`) ter-create sbg chat normal (chat 7858, status open + queued + menuState awaiting) → **Auto Reply terkirim ke Channel** (dir=out isAuto=true, detik sama) → nyangkut di antrean. Channel = one-way broadcast, bukan percakapan customer.
+**Bug:** postingan Channel WA milik tenant B ("Jadwal Oktober tayang…", JID `1203****@newsletter`) ter-create sbg chat normal (chat 7858, status open + queued + menuState awaiting) → **Auto Reply terkirim ke Channel** (dir=out isAuto=true, detik sama) → nyangkut di antrean. Channel = one-way broadcast, bukan percakapan customer.
 
 **Akar:** inbound filter cuma skip `status@broadcast`; JID `@newsletter` (fitur WA Channel) gak pernah ada di radar — pesan notify dari channel jalan ke `processIncomingMessage` → create chat → auto-reply.
 
@@ -1610,7 +1635,7 @@ nomor final diputuskan saat ship.
 
 **E2E:** +N17a-b (inbound @newsletter → handled=false, chat TIDAK dibuat) → v4000 **78/78** + regresi v3925 59 + v3924 72 + v3919 121 = **330/330 PASS**. Deploy: commit + tag + restart (gak ada migration).
 
-**Catatan prod:** chat sisa 7858 di-resolve (keluar antrean); postingan auto-reply yang sempat ke-publish ke Channel Mazaya dicek/dihapus manual dari WA app oleh tenant.
+**Catatan prod:** chat sisa 7858 di-resolve (keluar antrean); postingan auto-reply yang sempat ke-publish ke Channel tenant-B dicek/dihapus manual dari WA app oleh tenant.
 
 ---
 
@@ -1675,7 +1700,7 @@ nomor final diputuskan saat ship.
 4. **`scripts/rollback-v4.0.0.sh` --check memerlukan backup dibuat saat deploy** (deploy checklist: VACUUM INTO dulu) — script menolak jalan tanpa backup (fail-closed).
 5. **Trial endpoint metering tetap log** (chatId null) — sesuai spec §8; 2 call trial N10 → 2 row terverifikasi.
 
-**Rollout (spec §11):** semua default OFF/text → tenant aktifkan sendiri via radio; setelah QA + deploy: tawarkan aktivasi manual ke tenant pilot (Mazaya). Estimasi cost (spec §13): Rp 5–13/call; klinik off-hours ~300 pesan/bln ≈ Rp 1.5–4rb/bln (transparan via metering source='knowledge').
+**Rollout (spec §11):** semua default OFF/text → tenant aktifkan sendiri via radio; setelah QA + deploy: tawarkan aktivasi manual ke tenant pilot (tenant-B). Estimasi cost (spec §13): Rp 5–13/call; klinik off-hours ~300 pesan/bln ≈ Rp 1.5–4rb/bln (transparan via metering source='knowledge').
 
 **Deploy checklist (Alita — prod TIDAK disentuh selama implementasi):** backup `VACUUM INTO backup/saas-v3-backup-<ts>-pre-v4.0.0.db` + salinan /tmp + tag `v4.0.0` setelah migrate → `npx prisma migrate deploy` (migration 20260926065000, additive) → restart by-PID → smoke (kolom baru, 401 guard, health, 3 WA slot reconnect) → commit + tag `v4.0.0` → push.
 
@@ -1683,7 +1708,7 @@ nomor final diputuskan saat ship.
 
 # v3.9.25 — FEATURE: AI Hybrid Gateway Routing (LLM classifier fallback untuk Menu Gateway) (GO Kanaka 2026-09-26 03:18) — RELEASED 04:26 — USER-VERIFIED ✅ (Kanaka QA 05:09: "sudah bekerja dengan baik fiturnya. mantap")
 
-**Request (Kanaka 03:00–03:18, spec `docs/spec-v3.9.25-ai-hybrid-gateway.md`, keputusan D1–D10 + amandemen D5a terkunci):** trigger case nyata **Mazaya** — routing gateway strict
+**Request (Kanaka 03:00–03:18, spec `docs/spec-v3.9.25-ai-hybrid-gateway.md`, keputusan D1–D10 + amandemen D5a terkunci):** trigger case nyata **tenant-B** — routing gateway strict
 (keyword/nomor) gagal mengenal kalimat natural ("kak besok bisa jam berapa ya buat fisio?") → jatuh ke fallback padahal maksud jelas. Solusi: bila jawaban customer **gak kena** keyword/angka DAN tenant menyalakan AI Hybrid → LLM classifier murni memilih opsi ({position, confidence}) → sistem eksekusi **rules lama persis** (tag + replyText resmi). LLM TIDAK PERNAH menyusun pesan ke customer (D2).
 
 **Desain terkunci (spec §3):** D1 hybrid (keyword fast-path SELALU duluan, LLM hanya no-match) · D2 classifier murni · D3 confidence gate per-tenant (aiThreshold 0.50–0.95, slider + 3 preset: Longgar 0.55/Seimbang 0.70/Ketat 0.85) · D4 output JSON ketat (invalid/out-of-range/parse-fail → fallback lama) · D5 toggle 2 lapis (plan `featAiRouting` Lite ✗/Pro ✓/Max ✓ + per-tenant `aiHybrid` default FALSE) + D5a SA boleh toggle per-tenant via `?tenant=` (plan gate tetap mengikat SEMUA aktor) · D6 graceful degradation (gagal/timeout 8s/NO_CONFIG → perilaku lama, TIDAK PERNAH crash) · D7 metering `source='gateway'` + aiUsage bulan WIB di GET · D8 aiDescription per-opsi ≤200 (kosong → label+aliases) · D9 konteks ≤8 pesan (media → [media]) · D10 non-goals parked.
@@ -1727,7 +1752,7 @@ nomor final diputuskan saat ship.
 - **aiUsage shape** `{calls, costUsd, costRp, usdToIdr}` — spec minta {calls, costUsd, costRp}; usdToIdr ditambahkan utk transparansi kurs render FE (additive).
 - **planToJson + GET /api/sa/tenants aiHybridEnabled** — additive field utk panel SA D5a (echo plan baru + status toggle).
 
-**Rollout (spec §12):** default OFF semua tenant → behavior lama 100% sampai tenant menyalakan sendiri / SA flip via panel. Setelah QA lulus + deploy: tawarkan aktifasi ke **Mazaya** (case pemicu) — manual, by request. Estimasi biaya (spec §11): ≈ Rp 1.6/call; traffic 300 msg/bulan @30% no-match ≈ **Rp 145/bulan**.
+**Rollout (spec §12):** default OFF semua tenant → behavior lama 100% sampai tenant menyalakan sendiri / SA flip via panel. Setelah QA lulus + deploy: tawarkan aktifasi ke **tenant-B** (case pemicu) — manual, by request. Estimasi biaya (spec §11): ≈ Rp 1.6/call; traffic 300 msg/bulan @30% no-match ≈ **Rp 145/bulan**.
 
 **Deploy checklist (Alita):** backup DB → `npx prisma migrate deploy` (migrasi 2026092603450000, additive) → restart server 5047 → smoke: GET /api/menu-gateway aiUsage ada (plan ✓) / null (plan ✗); PUT aiHybrid true → runtime; E2E copy-db path di atas.
 
@@ -2050,7 +2075,7 @@ Implementasi single-round, semua **additive**, ZERO migration.
   → **73/73 PASS** (66 regresi + 7 baru).
 - Post-verify fresh curl (token copy): trends today `mode:hourly dates:20
   ['00'…'19'] counts:20 total:82`; avg-response today `mode:hourly avgLen:20
-  avgTotal:14.4`; tk-storage `totalBytes:9.581.449 fileCount:8 perTenant:[Mazaya
+  avgTotal:14.4`; tk-storage `totalBytes:9.581.449 fileCount:8 perTenant:[tenant-B
   9.581.449 B / 8 file]`; trends 7d shape unchanged (tanpa `mode`).
 - `npx vite build` exit 0; `node --check` superadmin.js + e2e-v3919.cjs OK.
 - Catatan ops: password SA env <6 char kena validasi change-password saat restore
@@ -2182,25 +2207,25 @@ Implementasi round-3 (round-2 Dory mati 6m49s — lanjut verified via git status
 
 # v3.9.18b — ENHANCEMENT: WA notify multi-target (2026-09-25)
 
-**Request (Kanaka 14:54):** tim Parahita juga mulai pakai ChatBareng — notif tunnel
-regen dikirim juga ke **grup Brandcom PDC** (tenant Parahita) pakai **API key
-Parahita** (`cbk_live_9Nz…`, scope send+read) — sekalian test jalur API kirim ke
+**Request (Kanaka 14:54):** tim tenant-A juga mulai pakai ChatBareng — notif tunnel
+regen dikirim juga ke **grup grup internal** (tenant A) pakai **API key
+tenant-A** (`cbk_live_***…`, scope send+read) — sekalian test jalur API kirim ke
 grup.
 
 **Perubahan:**
 - `state/saas_v3_notify.json` → format **multi-target**: `{ enabled, targets: [ … ] }`
-  (backward-compat: single-dict lama Zahrina era v3.9.18 tetap diterima).
+  (backward-compat: single-dict lama CS era v3.9.18 tetap diterima).
 - `saas_v3_tunnel_watchdog.py` — `load_notify_config()` return **LIST** target +
   `main()` loop: kirim per target, `wa_line` gabung hasil per target
-  ("Zahrina (Mazaya CS): terkirim ✅; Brandcom PDC (Parahita): terkirim ✅").
-- **Adopt grup Brandcom PDC** (orphan → assign PIC `parahitaadmin`) supaya
+  ("CS (tenant-B CS): terkirim ✅; grup internal (tenant-A): terkirim ✅").
+- **Adopt grup grup internal** (orphan → assign PIC `admin-tenant`) supaya
   `resolveTarget` API v1 bisa resolve `@g.us` (butuh row Chat tenant).
-- QA kirim manual: Zahrina (single → 200, thread @lid existing), Brandcom PDC
-  (group, 200, `waMessageId 3EB085378F9ACB6CCDC9CA`), invalid slot 400, isolasi
+- QA kirim manual: CS (single → 200, thread @lid existing), grup internal
+  (group, 200, `waMessageId ***`), invalid slot 400, isolasi
   tenant (t12 lihat slot-0 miliknya), partisi s0+s1 == baseline.
-- **Target #3 — Desta (Mazaya CS, 6285645028158@s.whatsapp.net)** (request Kanaka
-  15:30): kirim notif manual → 200, `waMessageId 3EB02CB7CF37B13836C010`,
-  ChatEvent api_message di chat 7565 ✓. Total 3 target: Zahrina, Desta, Brandcom
+- **Target #3 — CS (tenant-B CS, 6285****158@s.whatsapp.net)** (request Kanaka
+  15:30): kirim notif manual → 200, `waMessageId ***`,
+  ChatEvent api_message di chat 7565 ✓. Total 3 target: CS, CS, grup internal
   PDC. Notif ke target 1:1 tidak di-persist ke row Message chat CS — by design
   (API v1 one-way notification; thread CS tidak tercemar notif sistem).
 
@@ -2233,7 +2258,7 @@ health 200.
 
 # v3.9.16b — FIX: Logo branding gak ke-render + logo gak bisa dihapus (2026-09-25)
 
-**Bug (lapor Kanaka 13:32, logo 512×512 dipasang di tenant Parahita):**
+**Bug (lapor Kanaka 13:32, logo 512×512 dipasang di tenant A):**
 1. **Logo error di tampilan tenant** — cuma alt-text "logo". Akar: `GET /api/branding/logo`
    wajib auth (requireAuthFlexible: Bearer ATAU ?token=), tapi frontend pasang logo
    sebagai `<img :src="logoUrl">` polos — `<img>` tidak bisa membawa header
@@ -2255,7 +2280,7 @@ health 200.
 
 **QA (copy 5099 + prod 5047, Chrome 18801):** E2E removeLogo: 200 + file dihapus
 + logoPath null; idempotent 200; logo+removeLogo bersamaan → 400; re-upload → 200
-+ file baru tercatat. Prod: logo Parahita (512×512) fetch `?token=` → 200 PNG 40KB;
++ file baru tercatat. Prod: logo tenant-A (512×512) fetch `?token=` → 200 PNG 40KB;
 SPA login → `<img class=brand-logo-img>` natural 512×512 complete=true, wordmark
 "by ChatBareng" (teks sengaja hilang saat logo tampil — by design `showTextWithLogo`
 =false; bisa di-on kan kalau diminta).
@@ -2286,9 +2311,9 @@ miliar/row) → /folders 500 di COPY DB — ARTIFAK QA, bukan bug produksi (uplo
 capped 10MB/file via maxMediaSizeMb; mustahil overflow). Backlog: size → BigInt
 kalau suatu saat limit upload naik jauh di atas 2GB.
 
-# v3.9.15 — FIX: Branding live update + load saat SPA login (bug "ParahitaAsik") (2026-09-25)
+# v3.9.15 — FIX: Branding live update + load saat SPA login (bug "brandname-contoh") (2026-09-25)
 
-**Bug (Kanaka report 11:02):** superadmin set brandName tenant jadi "ParahitaAsik" →
+**Bug (Kanaka report 11:02):** superadmin set brandName tenant jadi "brandname-contoh" →
 tersimpan benar di DB + audit `branding_update` OK, TAPI header tenant tetap
 "ChatBareng" polos. Dua akar masalah (frontend murni, backend bersih):
 1. **Branding cuma di-load di `App.vue onMounted`** (sekali per full page load).
@@ -2528,7 +2553,7 @@ deadlock, deep-link JID → toast ramah, orphan intercept konsisten, TDZ fix val
    **Fix:** GET /api/chats/:id non-numerik → 404 bersih; UI: Buka grup yatim
    dialihkan ke dialog Assign PIC (grup belum di-adopt = belum ada thread).
 3. **Chat baru dari pesan keluar owner: nama = pushName OWNER** (kasus Nurhayati
-   6281331370730: chat 7717 lahir dari pesan keluar 05:31 → contactName
+   6281****730: chat 7717 lahir dari pesan keluar 05:31 → contactName
    "Kanaka Prabhata"; pushName balasan Nurhayati tak pernah meng-update).
    **Fix:** (a) create-from-incoming dgn msg.key.fromMe → contactName null
    (pushName owner bukan nama kontak); (b) backfill pushName pelanggan dari
@@ -2801,8 +2826,8 @@ menu-gw per-slot, logout guard, routing assigned + validasi agent, release await
   bisa diandalkan (unicode/homoglyph ditolak 400 sebelum sampai DB).
 - **Login path tidak berubah** (findUnique exact) — data existing aman: audit
   9 user, 0 case-collision; username yang sudah dipakai tetap kebaca persis.
-- **QA (Alita):** dup CI lintas tenant 409 + saran ('KANAKA' vs 'kanaka' Mazaya,
-  'Shieva'/'shieva' via admin tenant), dup milik tenant lain ('parahitaadmin') 409,
+- **QA (Alita):** dup CI lintas tenant 409 + saran ('KANAKA' vs 'kanaka' tenant-B,
+  'CS'/'shieva' via admin tenant), dup milik tenant lain ('admin-tenant') 409,
   unicode 400, username unik 201, tenant QA Gamma di-purge setelahnya (audit
   survive), WA reconnect kedua tenant, data utuh.
 
@@ -2830,7 +2855,7 @@ menu-gw per-slot, logout guard, routing assigned + validasi agent, release await
 - **Kuota kontak di jalur WA masuk:** auto-create kontak di-skip DIAM bila kuota
   penuh (pool.js syncContactFromChat, autoReply, groups) — chat & pesan TETAP
   diproses, tidak pernah memblokir pesan masuk. Log throttle 1x/jam/tenant.
-- **Tenant lama (Parahita #4, Mazaya #8) di-seed plan `max` otomatis di boot** —
+- **Tenant lama (tenant-A #4, tenant-B #8) di-seed plan `max` otomatis di boot** —
   fitur yang sebelumnya terbuka tetap terbuka, tidak ada perubahan perilaku.
 - **SuperAdmin API & UI:** create tenant dengan dropdown preset (default Lite);
   GET/PUT plan (apply preset + override individual, null = unlimited); usage
@@ -2850,7 +2875,7 @@ menu-gw per-slot, logout guard, routing assigned + validasi agent, release await
   serialize a BigInt" — plan raw di-res.json langsung; fix: serialisasi lewat
   planToJson (BigInt → Number). Tenant #9 sempat ter-create sebelum error
   (non-fatal, di-purge saat QA cleanup).
-- **Fix migrasi (bug laporan owner 15:49):** template & pengumuman Mazaya
+- **Fix migrasi (bug laporan owner 15:49):** template & pengumuman tenant-B
   gibberish setelah migrasi v3.3 — migrasi over-encrypt content yang di app
   disimpan PLAINTEXT. Decrypt in-place 44 template + 4 pengumuman tenant 8
   (0 sisa terenkripsi, verified). `migrate-mazaya-from-hub.cjs` di-patch agar
@@ -2859,15 +2884,15 @@ menu-gw per-slot, logout guard, routing assigned + validasi agent, release await
   Lite 403 vs Pro 200; agent quota 403 di user ke-4 (3/3); contact quota
   403 di kontak ke-3 (override maxContacts=2, preset label → custom);
   TK quota 403 (18 B/1 B) + restore; branding brandName + logo upload +
-  /auth/me + serve logo ?token= 200 PNG; backup Mazaya 21,4 MB / 45 entri /
+  /auth/me + serve logo ?token= 200 PNG; backup tenant-B 21,4 MB / 45 entri /
   manifest tables match / filesCopied 12; audit 12 aksi tercatat; purge
   QA Lite & QA Beta — TenantPlan cascade ✓, SaAuditLog survive ✓, data
-  Parahita & Mazaya utuh ✓ (chat 2532/2603, msg t4 80 / t8 2603), WA
+  tenant-A & tenant-B utuh ✓ (chat 2532/2603, msg t4 80 / t8 2603), WA
   reconnect ✓ kedua tenant.
 
-## v3.3 — Tenant Mazaya: migrasi full dari hub non-SaaS (POC 2 tenant paralel) (2026-09-22)
+## v3.3 — Tenant tenant-B: migrasi full dari hub non-SaaS (POC 2 tenant paralel) (2026-09-22)
 
-- Request owner (12:03): tenant kedua atas nama **Mazaya** — isinya seluruh
+- Request owner (12:03): tenant kedua atas nama **tenant-B** — isinya seluruh
   ChatBareng non-SaaS (users, chat, riwayat pesan, kontak, tag, template,
   pengumuman, blast, file, config) sebagai proof of concept dua tenant
   bekerja bersamaan.
@@ -2886,18 +2911,18 @@ menu-gw per-slot, logout guard, routing assigned + validasi agent, release await
   8 file (media file re-encrypted di disk), 1 scheduled msg, 4 csat, 7 note,
   347 event, 30 purgeLog, + semua config singleton (app/autoReply/appearance
   #FF69B4/csat/backup/menuGateway + 2 opsi).
-- Isolasi terverifikasi: token admin Mazaya (shieva) → 200, scope tenant 8;
-  Parahita (4) intact. 19 GAL yatim di-skip (audit lama grup yang sudah
+- Isolasi terverifikasi: token admin tenant-B (shieva) → 200, scope tenant 8;
+  tenant-A (4) intact. 19 GAL yatim di-skip (audit lama grup yang sudah
   tidak ada — tidak dipakai operasional).
 - PENTING: ini SALINAN, bukan move — hub non-SaaS tetap jalan utk nomor
-  Mazaya; WA tenant Mazaya di SaaS belum dipair (pesan baru tetap masuk hub).
+  tenant-B; WA tenant B di SaaS belum dipair (pesan baru tetap masuk hub).
   Pairing WA = keputusan owner (nomor sama 2 sistem = double auto-reply).
 - Backup pra-migrasi: wa-cs-hub/backup/pre-mazaya-20260922-1251/ +
   wa-cs-hub-saas-v3/backup/pre-mazaya-20260922-1251/ (md5 match).
 
 ## v3.2 — WhatsApp LIVE per tenant: QR + pairing code + reconnect/logout (2026-09-22)
 
-- Laporan owner (10:54): tenant "Parahita" baru dibikin, scan QR tapi QR GAK
+- Laporan owner (10:54): tenant "tenant-A" baru dibikin, scan QR tapi QR GAK
   muncul. Bukan bug runtime — ini fitur fase 2 yang belum diport: v3 masih
   jalan dgn `WA_DISABLED=1` + pool stub fase 1 (endpoint /api/wa/qr memang
   nolak: "koneksi nyata = fase 2").
@@ -2919,7 +2944,7 @@ menu-gw per-slot, logout guard, routing assigned + validasi agent, release await
   - `WA_DISABLED=1` tetap didukung penuh sbg kill-switch (sekarang 0)
 - routes/wa.js: stub fase 1 → endpoint nyata (status/qr/phone/reconnect/
   logout w/ ?confirm=true/pairing-code), semua tenant-scoped (requireTenant).
-- Deploy: restart 5047 → boot bersih, pool langsung connect tenant "Parahita"
+- Deploy: restart 5047 → boot bersih, pool langsung connect tenant "tenant-A"
   → QR diterima, menunggu scan.
 - E2E live (API, token admin tenant): /api/wa/status → {qrNeeded:true,
   state:'qr', baileysVersion 2.3000.x}; /api/wa/qr → data URL PNG 7.4KB;
@@ -2947,7 +2972,7 @@ menu-gw per-slot, logout guard, routing assigned + validasi agent, release await
   DELETE cs via API admin tenant → 200 ok; residual SEMUA relasi = 0;
   chat/pesan/catatan terjaga (chat auto-unassigned, catatan & scheduled
   transfer ke admin). Tenant uji lalu dipurge sendiri via fitur v3.1.2
-  (dogfood) — platform kembali bersih; tenant "Parahita" milik owner
+  (dogfood) — platform kembali bersih; tenant "tenant-A" milik owner
   (dibuat 10:19) GAK tersentuh.
 
 ## v3.1.2 — Hapus Permanen Tenant (purge) (2026-09-22)
@@ -3219,7 +3244,7 @@ menu-gw per-slot, logout guard, routing assigned + validasi agent, release await
 - Root cause: display baca field denormalized `chat.contactName`, tapi PUT
   `/api/contacts/:id` cuma simpen ke row Contact — gak pernah sync ke field display.
   Bukti DB: kontak `name="Master Kanaka Prabhata"` vs `chat.contactName="Kanaka
-  Prabhata"` (2 mismatch: Kanaka + MP Desta).
+  Prabhata"` (2 mismatch: Kanaka + MP CS).
 - Fix 3 lapis:
   1. **Server** (`src/routes/contacts.js`): PUT sync nama ke `chat.contactName` +
      broadcast `chat_update { contactName }`; `autoLinkContactChatByPhone` ikut
@@ -3231,7 +3256,7 @@ menu-gw per-slot, logout guard, routing assigned + validasi agent, release await
      (dulu cuma isi bila kosong — sekarang selalu override) + `onChatUpdate`
      reaktif `contactName` (header + chatlist realtime, lintas sesi).
 - Backfill one-time: 2 mismatch lama di-sync (Kanaka Prabhata → Master Kanaka
-  Prabhata; Desta → MP Desta). Backup DB `/tmp/pre-backfill-name-*.db`.
+  Prabhata; CS → MP CS). Backup DB `/tmp/pre-backfill-name-*.db`.
 - Restart server diperlukan; health 200, WA reconnect; chunk Dashboard-btXn256L.js.
 
 ## v0.14.5 — TK Link + CSAT + multiline display (2026-09-18) — QA LULUS (Kanaka 13:08 / 13:28 / 13:53)
@@ -3485,7 +3510,7 @@ kedua file ✅ · diff audit: hanya additive di 3 file ✅ · unit formatter 11/
 restart 5030 (kill PID eksplisit, setsid nohup + disown) → health 200 + "WA Connected"
 tanpa re-pair (multi-file auth state persist) ✅ · smoke: /api/wa/qr masih hidup (400
 "QR not needed — open"), POST pairing-code saat connected → 409 ramah, nomor invalid
-→ 400 ramah, tanpa token → 401, status tetap connected (62881080702624) ✅ ·
+→ 400 ramah, tanpa token → 401, status tetap connected (6288****624) ✅ ·
 cloudflared tidak disentuh ✅. Backup DB: backup/pre-v0.13.7-20260912-124517.db.
 
 **QA Kanaka (checklist spec §5):** default QR ✅ (dicek saat build) · pairing via kode
@@ -4251,7 +4276,7 @@ All notable changes to this project will be documented in this file.
 - **Bug #4: Outgoing message bubble muncul 2x** — Pas CS kirim reply, `chats.sendReply()` nambah pesan ke `currentMessages` (optimistic update), tapi Socket.IO `new_message` event juga fire untuk pesan yang sama ke pengirim. Hasilnya: bubble duplikat. Fix: tambah dedup check di `onNewMessage` handler — skip kalau pesan dengan `id` atau `waMessageId` yang sama udah ada di `currentMessages`.
 
 ### Notes
-- WA gateway OpenClaw di-logout sementara (nomor Parahita dipake buat test WA CS Hub)
+- WA gateway OpenClaw di-logout sementara (nomor tenant-A dipake buat test WA CS Hub)
 - WA Bisnis berhasil connect ke WA CS Hub setelah fix v0.1.1
 - Outgoing message confirmed working (pesan sampai ke penerima)
 
@@ -4324,7 +4349,7 @@ All notable changes to this project will be documented in this file.
 - **Frontend** — tombol Transfer ↗ (warna ungu) cuma muncul untuk pemilik chat atau admin
 
 ### Fixed
-- **Bug #7: Device suffix mismatch** — `phoneNumberShare` event mengirim LID dengan device suffix (`260678896062673:35@lid`) tapi DB simpan tanpa suffix (`260678896062673@lid`). Fix: normalize LID dengan strip `:XX` suffix sebelum query DB
+- **Bug #7: Device suffix mismatch** — `phoneNumberShare` event mengirim LID dengan device suffix (`260678896062673:35@lid`) tapi DB simpan tanpa suffix (`2606****@lid`). Fix: normalize LID dengan strip `:XX` suffix sebelum query DB
 - **Bug #8: CS bisa transfer chat orang lain** — tambah backend guard + frontend hide tombol Transfer untuk non-pemilik
 
 ---
@@ -4776,7 +4801,7 @@ All notable changes to this project will be documented in this file.
 **Rating per-agent (klarifikasi Kanaka):** rating melekat ke CS yang me-resolve saat survey terbit (createdById), kumulatif per-CS di Analytics (avg + distribusi + respons rate).
 
 
-**Post-verify tambahan (20:30):** QA simulasi loop penuh (chat TEST-QA-LOOP) — STEP 1 resolve → survey #4 terbit ✓; STEP 2 consume rating "4" → rating tersimpan + respondedAt ✓, chat tetap resolved ✓; STEP 3 resolve kedua → cooldown blok survey baru (total tetap 1) ✓. Cleanup: artefak TEST-QA-LOOP dihapus (residual 0), CSAT kembali OFF. Catatan: 2 survey di chat asli Kanaka (177592720191595@lid) dibiarkan — data nyata dari QA Kanaka (id 2 rated 4; id 3 pending — dengan v0.10.5, balasan rating Kanaka akan dikonsumsi silent).
+**Post-verify tambahan (20:30):** QA simulasi loop penuh (chat TEST-QA-LOOP) — STEP 1 resolve → survey #4 terbit ✓; STEP 2 consume rating "4" → rating tersimpan + respondedAt ✓, chat tetap resolved ✓; STEP 3 resolve kedua → cooldown blok survey baru (total tetap 1) ✓. Cleanup: artefak TEST-QA-LOOP dihapus (residual 0), CSAT kembali OFF. Catatan: 2 survey di chat asli Kanaka (1775****@lid) dibiarkan — data nyata dari QA Kanaka (id 2 rated 4; id 3 pending — dengan v0.10.5, balasan rating Kanaka akan dikonsumsi silent).
 
 ---
 
@@ -4960,7 +4985,7 @@ All notable changes to this project will be documented in this file.
 
 ## v3.5 — LID ↔ Phone Matching + greeting skip CS-initiated (2026-09-22)
 
-- **Bug report owner (19:58, tenant Parahita / kontak "Berliana"):** initiate chat
+- **Bug report owner (19:58, tenant A / kontak "CS"):** initiate chat
   dari kontak (nomor hape) → balasan klien nyasar ke chat BARU (@lid) + kontak
   dobel + greeting first-of-day nyasar. Root cause: WA modern pakai LID sebagai
   identitas pengirim; app match chat by waJid mentah → balasan LID = orang baru.
@@ -4992,9 +5017,9 @@ All notable changes to this project will be documented in this file.
   (20:35):** contact LID di-RELOCATE ke chat phone (bukan dihapus) bila chat phone
   belum punya contact — tanpa patch ini, kontak "Kolonel Kanaka Prabhata" (t8)
   hilang permanen karena contact-nya hanya ada di sisi LID.
-- **Eksekusi merge (Alita, app stopped): 6/6 pasangan sukses** — Berliana t4
+- **Eksekusi merge (Alita, app stopped): 6/6 pasangan sukses** — CS t4
   (7607→7606, 9 pesan jadi satu), Kolonel Kanaka t8 (5074→5089, 32 pesan + nama
-  survive), Nai/Alita/MP Desta/Lili t8. Verify: msg t4=90 t8=2603 (utuh), chat
+  survive), Nai/Alita/MP CS/Lili t8. Verify: msg t4=90 t8=2603 (utuh), chat
   t4=21 t8=2527 (dobel kehapus), WA reconnect kedua tenant.
 - **Skema:** `Chat.lidJid String?` + `@@index([tenantId, lidJid])` — additive
   murni (db push sukses tanpa destructive). Backup pra-merge:
@@ -5002,16 +5027,16 @@ All notable changes to this project will be documented in this file.
 - **QA (Dory, smoke 4/4 PASS):** (a) LID→phone chat existing + lidJid set;
   (b) chat LID baru + phoneJid mapping; (c) phone→chat LID existing, pesan
   gabung; (d) greeting skip + marker. Tenant QA di-purge bersih. Counts
-  Parahita/Mazaya utuh sebelum/sesudah.
+  tenant-A/tenant-B utuh sebelum/sesudah.
 
 ## v3.5.1 — Hotfix routing: exact LID chat lama menang atas phone chat (regresi kasus owner) (2026-09-23)
 
-- **Regresi lapor owner (02:27, tenant Parahita):** setelah v3.5, balasan klien
+- **Regresi lapor owner (02:27, tenant A):** setelah v3.5, balasan klien
   STILL nyasar — tapi ke pola BEDA: masuk ke chat LID LAMA (chat #5, sisa test
   auto-reply sehari sebelumnya), bukan chat phone yang baru di-initiate (#7635).
 - **Root cause:** routing v3.5 prioritas *exact match LID dulu* — chat LID lama
   yang kebetulan exist menang sebelum `remoteJidAlt` (nomor hape) sempat dicek.
-  v3.5 cuma nutup kasus "LID chat belum ada" (Berliana), bukan "LID chat lama ada".
+  v3.5 cuma nutup kasus "LID chat belum ada" (CS), bukan "LID chat lama ada".
 - **Fix (pool.js):** pesan LID yang membawa altJid phone → chat PHONE diprioritaskan
   atas exact LID chat; kalau DUA-DUANYA ada → chat LID lama di-merge inline ke
   chat phone (`mergeLidIntoPhoneChat`) lalu route ke phone. Sisi phone-JID masuk
@@ -5055,7 +5080,7 @@ All notable changes to this project will be documented in this file.
 - **QA (tenant dummy, purged):** DELETE admin 200 + verify all-zero + media
   file hilang; role cs → 403; lintas tenant → 404 (isolasi); LIVE socket
   event diterima; build OK (snapshot public-pre-build-20260923-0316);
-  restart 1x by PID; WA t4+t8 reconnect; data Parahita/Mazaya utuh.
+  restart 1x by PID; WA t4+t8 reconnect; data tenant-A/tenant-B utuh.
 
 ## v3.6.1 — Fix: dialog konfirmasi gak nutup setelah tap Hapus (double-mount ConfirmDialog) (2026-09-23)
 
@@ -5079,13 +5104,13 @@ All notable changes to this project will be documented in this file.
 ### "Hapus Chat" pilihan kontak + anti-duplicate re-link
 - **Kebab menu:** dua item admin-only — "🗑️ Hapus Chat" (kontak DIPERTAHANKAN, default) & "🗑️ Hapus Chat + Kontak" (kontak ikut terhapus, behavior v3.6)
 - **API:** `DELETE /api/chats/:id?deleteContact=false|true` — absent = false = keep (detach `contact.chatId=null`, data kontak utuh); purgeLog reason mencatat mode (kept|deleted)
-- **Anti-duplicate re-link** — helper baru `src/utils/contactRelink.js` dipanggil di 4 jalur (pool.js syncContactFromChat, GET /api/contacts/by-chat/:chatId, autoReply setContactMenuShown, POST /api/contacts/:id/open): kontak orphan by-phone tenant-scoped di-re-link race-safe (updateMany chatId:null), bukan bikin dobel — kasus "Berliana" tidak kambuh lewat pintu manapun
+- **Anti-duplicate re-link** — helper baru `src/utils/contactRelink.js` dipanggil di 4 jalur (pool.js syncContactFromChat, GET /api/contacts/by-chat/:chatId, autoReply setContactMenuShown, POST /api/contacts/:id/open): kontak orphan by-phone tenant-scoped di-re-link race-safe (updateMany chatId:null), bukan bikin dobel — kasus "CS" tidak kambuh lewat pintu manapun
 - **Dialog berbeda** — keep: "Riwayat chat dihapus, kontaknya tetap tersimpan"; delete: dialog v3.6
 - QA 8/8 PASS di tenant dummy (id 17, purged bersih); 2 bug ketemu saat QA langsung difix (F1: fallback C4 by-phone tabrak unique chatId → 500; F2: helper orphan-first + unique-safe). Laporan: `docs/report-v3.7.md`
 
 ## v3.7.1 — 2026-09-23
 ### Hotfix branding per-tenant gak tampil di header
-- **Bug:** brandName tenant (contoh "Mazaya Fit") tersimpan bener di DB + tersaji via /auth/me, TAPI header cuma nunjukin suffix "by ChatBareng" — nama brand gak pernah muncul.
+- **Bug:** brandName tenant (contoh "tenant-B Fit") tersimpan bener di DB + tersaji via /auth/me, TAPI header cuma nunjukin suffix "by ChatBareng" — nama brand gak pernah muncul.
 - **Akar:** `BrandLogo.vue` — computed `effectiveText` (brandName || fallback) ada sejak v3.4 tapi **template nampilin prop `text` mentah** (kosong di header tenant; prop text cuma dipakai Login). Sisa implementasi v3.4.
 - **Fix:** template pakai `{{ effectiveText }}` (1 baris) — brandName tenant kini tampil di topbar desktop + mobile, suffix "by ChatBareng" tetap kecil di sebelahnya. Login tetap "ChatBareng" polos (by design).
 - Frontend-only, build ulang (index--Z7HdcXL.js + BrandLogo-Ddr-f2ho.js). Verified compiled chunk render pakai computed, bukan prop.
@@ -5127,7 +5152,7 @@ All notable changes to this project will be documented in this file.
 - **MEDIUM-1:** blast dedup by phone antar chatIds — kontak sama dengan ≥2 chat (slot beda) kini HANYA dikirim sekali (chat lastMessageAt terbaru; tie → id terkecil). Cegah pelanggan kena blast dobel lintas nomor
 - **MEDIUM-2 (carry-over v3.9):** PUT /api/wa/numbers/:slot kini guard kuota plan.maxNumbers saat upsert-create (403) — tutup bypass via API langsung
 - **LOW-1:** /open dengan numberSlot invalid eksplisit → 400 (bukan silent-fallback slot-0)
-- Unit test dedup PASS (chat dobel 628111 → 1 terpilih, LID-only & phone unik tetap masuk); restart by-PID (61483→62374), health 200
+- Unit test dedup PASS (chat dobel nomor-uji → 1 terpilih, LID-only & phone unik tetap masuk); restart by-PID (61483→62374), health 200
 
 **Tambalan audit Kimi-K3 (GO-WITH-NOTES → GO, commit v3.9.4b):**
 - HIGH-1: neutralisasi shared MenuGatewayConfig saat mode menu per-slot dari Auto Reply

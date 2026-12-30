@@ -88,6 +88,10 @@ Tidak ada data yang keluar: sesi WhatsApp, DB, media — semuanya file LOKAL di 
 
 Semua rilis di-[CHANGELOG.md](CHANGELOG.md). Tag + installer di [Releases](https://github.com/kanaaka/ChatBareng-SaaS/releases).
 
+> **Aturan kontribusi:** repo ini publik — **jangan** tulis nama tenant/pelanggan, nomor
+> telepon, JID, message id, atau API key di commit message, CHANGELOG, release notes,
+> maupun nama branch/file. Lihat [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## 📄 License
 
 [MIT](LICENSE) — © 2026 Kanaka Prabhata (kanaaka)
