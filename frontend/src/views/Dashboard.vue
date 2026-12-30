@@ -1788,6 +1788,10 @@ function onChatUpdate(data) {
     chats.fetchChats(chats.filterParams).catch(() => {})
   }
   if (currentChat.value && data.chatId === currentChat.value.id) {
+    // v4.6.43 — chat_update = ada aktifitas chat. Flush buffer utk chat ini
+    // HANYA kalau fetchChat tidak sedang berjalan (kalau in-flight, biarkan
+    // buffer di-flush setelah fetch selesai — hindari push ke array basi).
+    if (!_chatFetchInFlight && pendingNewMessages.length) flushPendingNewMessages(data.chatId)
     if (data.unreadCount !== undefined) currentChat.value.unreadCount = data.unreadCount
     // v0.14.6 — sync nama kontak manual realtime (edit oleh user lain / sesi lain)
     if (data.contactName !== undefined) currentChat.value.contactName = data.contactName
@@ -2058,11 +2062,12 @@ function onAppResumeSync() {
         _chatFetchInFlight = false
         if (chats.currentChat?.id === chatId && currentChat.value?.id === chatId) {
           currentChat.value = chats.currentChat
-          if (chats.currentMessages.length !== currentMessages.value.length) {
-            currentMessages.value = chats.currentMessages
-            flushPendingNewMessages(chatId)
-            nextTick(scrollToBottom)
-          }
+          // v4.6.43 — selalu ikut array store + flush buffer. Dulu flush hanya
+          // saat length beda → pesan yang masuk SETELAH GET (buffer) tidak pernah
+          // di-flush → tidak muncul sampai pindah chat. (Sekarang selalu.)
+          currentMessages.value = chats.currentMessages
+          flushPendingNewMessages(chatId)
+          nextTick(scrollToBottom)
         }
       })
     }

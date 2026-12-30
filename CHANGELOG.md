@@ -1,3 +1,27 @@
+# v4.6.43 — Fix lanjutan race chat detail: buffer new_message tidak ke-flush setelah resume-sync (focus) — 2026-12-30
+
+Lanjutan v4.6.42. Lapor Kanaka: bubble "No content" sudah hilang, TAPI pesan
+masuk dari pelanggan (saat chat area terbuka) masih tidak langsung muncul —
+harus pindah chat dulu. Chat list tetap langsung benar.
+
+## Akar
+`onAppResumeSync` (dipicu window `focus` / visibilitychange / socket reconnect)
+men-set `_chatFetchInFlight = true` lalu `chats.fetchChat(chatId).then(...)`,
+dan **hanya** reassign `currentMessages` + `flushPendingNewMessages(chatId)`
+DI DALAM `if (chats.currentMessages.length !== currentMessages.value.length)`.
+Kalau GET balik dengan panjang SAMA (pesan sudah terhitung di array lama
+ataupun GET tidak memuat pesan yang baru masuk), buffer tidak pernah di-flush →
+pesan di buffer tidak tampil sampai `selectChat` ulang (pindah chat).
+
+## Perubahan (Dashboard.vue)
+- `onAppResumeSync`: setelah fetchChat selesai → **selalu**
+  `currentMessages.value = chats.currentMessages` + `flushPendingNewMessages(chatId)`
+  (hapus syarat length beda).
+- `onChatUpdate`: flush buffer chat aktif bila **tidak** sedang fetch in-flight
+  (`if (!_chatFetchInFlight && pendingNewMessages.length)`) — defense kalau
+  flush di jalur lain terlewat; jangan flush saat in-flight (array masih basi).
+- `tests/v4643-flush-buffer.test.js` (3 kasus) — total 97 pass.
+
 # v4.6.42 — Fix race chat detail (bubble "No content" saat pelanggan balas cepat) + attach multi-file — 2026-12-30
 
 Lapor Kanaka: (1) saat chat dibuka lalu pelanggan langsung balas, bubble muncul
