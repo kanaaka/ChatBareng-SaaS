@@ -3137,7 +3137,13 @@ async function processIncomingMessage(tenantId, msg, meta = {}) {
 
   // Broadcast scoped ke room tenant (plaintext utk UI)
   // v3.9.14 — payload bawa quoted shape konsisten dgn REST (§6 spec)
-  broadcast.emitToTenant(tid, 'new_message', { chatId: chat.id, message: buildBroadcastPayload(dbMsg) })
+  // v4.6.44 — FIX: buildBroadcastPayload ASYNC → WAJIB di-await. Tanpa await,
+  // yang dikirim ke socket.io adalah Promise → terserialisasi jadi `{}` →
+  // FE onNewMessage menerima message kosong (dulu jadi bubble "No content" di
+  // kanan; setelah guard v4.6.42 jadi diabaikan total → pesan tidak muncul
+  // sampai pindah chat / refetch). Chat list tetap benar karena pakai chat_update.
+  const newMessagePayload = await buildBroadcastPayload(dbMsg)
+  broadcast.emitToTenant(tid, 'new_message', { chatId: chat.id, message: newMessagePayload })
   broadcast.emitToTenant(tid, 'chat_update', {
     chatId: chat.id,
     lastMessage: preview,

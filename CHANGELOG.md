@@ -1,3 +1,36 @@
+# v4.6.44 — FIX AKAR: await buildBroadcastPayload — pesan masuk 1:1 realtime tidak pernah sampai ke chat area — 2026-12-30
+
+Lapor Kanaka (lanjutan): chat list langsung benar, tapi bubble chat area tidak
+muncul sampai pindah chat / pindah jendela. Setelah guard v4.6.42 bubble
+"No content" hilang → pesan tidak tampil sama sekali.
+
+## AKAR SEBENARNYA
+`src/wa/pool.js` — `buildBroadcastPayload(dbMsg)` adalah **async** tetapi
+dipanggil TANPA `await` di emit `new_message`:
+
+    broadcast.emitToTenant(tid, 'new_message', { chatId: chat.id, message: buildBroadcastPayload(dbMsg) })
+
+Socket.io men-serialisasi Promise menjadi `{}` → FE `onNewMessage` menerima
+`message: {}`:
+- sebelum v4.6.42: push `{}` → bubble "No content" di **kanan** (direction
+  undefined → tidak 'in' → class out) — persis laporan pertama Kanaka.
+- setelah v4.6.42 (guard id/content/mediaType): diabaikan → tidak muncul sama
+  sekali sampai pindah chat (fetch ulang REST benar).
+Chat list tetap benar karena memakai `chat_update` (lastMessage string).
+Asal regresi: v3.9.14 (Quote Reply, 25 Sep 2026) — payload inline diganti helper
+async `buildBroadcastPayload` tanpa menambah await.
+
+## Perubahan
+- `src/wa/pool.js`: `const newMessagePayload = await buildBroadcastPayload(dbMsg)`
+  → emit `new_message` memakai `newMessagePayload`.
+- `tests/v4644-await-broadcast.test.js` (2 kasus) — total 99 pass.
+
+## Catatan
+- Ini juga menjelaskan kenapa sebelumnya kadang "No content" kadang tidak: pesan
+  auto-reply/gateway/scheduler memakai emit ber-object langsung (bukan helper
+  async) → tampil normal; pesan pelanggan 1:1 selalu `{}`.
+- Patch FE v4.6.42/v4.6.43 tetap berguna (buffer saat fetch in-flight + flush
+  setelah resume-sync) tapi bukan akar utama.
 # v4.6.43 — Fix lanjutan race chat detail: buffer new_message tidak ke-flush setelah resume-sync (focus) — 2026-12-30
 
 Lanjutan v4.6.42. Lapor Kanaka: bubble "No content" sudah hilang, TAPI pesan
