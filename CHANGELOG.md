@@ -1,3 +1,34 @@
+# v4.6.42 — Fix race chat detail (bubble "No content" saat pelanggan balas cepat) + attach multi-file — 2026-12-30
+
+Lapor Kanaka: (1) saat chat dibuka lalu pelanggan langsung balas, bubble muncul
+sebagai "No content" di kanan (bukan kiri); chat list sudah benar; pindah chat
+lalu balik → baru benar. (2) attach file hanya bisa 1 file, mau bisa multi.
+
+## (1) Race chat detail — Dashboard.vue
+- Akar: `selectChat()` set `currentChat` SEBELUM `fetchChat` selesai (jendela
+  fetch in-flight). Event `new_message` yang masuk di jendela itu di-push ke
+  `currentMessages` (masih [] / thread chat lama) lalu array ditimpa hasil GET
+  → pesan hilang / bubble aneh.
+- Fix:
+  - `pendingNewMessages` buffer + `bufferPendingNewMessage()` / `flushPendingNewMessages()`
+    (dedupe by id / waMessageId, sort kronologis, max 200 entri).
+  - `_chatFetchInFlight` true selama fetchChat; `onNewMessage` menampung ke buffer
+    saat in-flight, flush setelah `currentMessages.value = chats.currentMessages`.
+  - Guard: event tanpa id & tanpa content/mediaType diabaikan (bukan bubble nyata).
+  - Resume-sync refetch juga pakai flag + flush.
+  - Kalau fetchChat gagal (chat 404/403), buffer chat itu dibuang.
+
+## (2) Attach multi-file — ChatDetail.vue + Dashboard.vue
+- Input file `multiple` (max 10 file per kirim — `MAX_MEDIA_FILES`).
+- Preview modal: daftar `pendingMediaFiles` (nama, ukuran, ✕ hapus per file),
+  caption satu untuk semua file; header "Kirim N file ke …?".
+- `confirmSendMedia()` → emit `upload-media` dengan `files` array.
+- `handleFileUpload()` di Dashboard: upload SEQUENTIAL (await per file, 1 request
+  `POST /api/chats/:id/media` per file) — urutan WA terjaga, tidak flood; toast
+  progres "Mengirim media 2/3"; error per file tidak menghentikan file lain.
+- Legacy single-file (`payload.file`) tetap jalan.
+
+- **`tests/v4642-chat-race-multiattach.test.js`** (3 kasus) — total 94 pass.
 # v4.6.41 — Media gagal diunduh: label beda dari media import + payload tersimpan → retry beneran — 2026-12-26
 
 Lapor Kanaka (screenshot): chat Hafran (6281395012426, tenant Parahita) 10:31 —

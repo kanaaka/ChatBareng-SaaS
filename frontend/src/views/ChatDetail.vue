@@ -608,6 +608,7 @@
         ref="fileInputRef"
         type="file"
         accept="image/*,video/*,audio/*,.pdf"
+        multiple
         class="hidden"
         @change="onFileSelected($event)"
       />
@@ -832,7 +833,7 @@
     <!-- D4 — Modal Preview + Caption saat attach file/gambar -->
     <Teleport to="body">
       <div
-        v-if="pendingMediaFile"
+        v-if="pendingMediaFiles.length"
         class="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4"
         @click="cancelSendMedia"
       >
@@ -843,27 +844,31 @@
           <!-- Header -->
           <div class="flex items-center justify-between mb-3">
             <span class="font-semibold text-sm">
-              Kirim {{ pendingMediaFile.type.startsWith('image/') ? 'gambar' : 'file' }} ke {{ chat.contactName || chat.contactPhone }}?
+              Kirim {{ pendingMediaFiles.length }} file ke {{ chat.contactName || chat.contactPhone }}?
             </span>
             <button @click="cancelSendMedia" class="p-1 rounded-full hover:bg-black/5 text-gray-500">✕</button>
           </div>
 
-          <!-- Preview -->
-          <div v-if="pendingMediaPreviewUrl" class="mb-2">
-            <img
-              :src="pendingMediaPreviewUrl"
-              class="w-full max-h-56 object-contain bg-black/5 rounded-lg"
-              :alt="pendingMediaFile.name"
-            />
-            <div class="text-xs text-gray-400 mt-1 truncate">{{ pendingMediaFile.name }} · {{ formatFileSize(pendingMediaFile.size) }}</div>
-          </div>
-          <div v-else class="flex items-center gap-3 bg-black/5 rounded-lg p-3 mb-2">
-            <span class="text-2xl flex-shrink-0">
-              {{ pendingMediaFile.type.startsWith('video/') ? '🎬' : pendingMediaFile.type.startsWith('audio/') ? '🎵' : '📄' }}
-            </span>
-            <div class="min-w-0">
-              <div class="text-sm font-medium truncate">{{ pendingMediaFile.name }}</div>
-              <div class="text-xs text-gray-400">{{ formatFileSize(pendingMediaFile.size) }}</div>
+          <!-- Preview (v4.6.42 — multi-file: daftar file yang akan dikirim) -->
+          <div class="mb-2 max-h-56 overflow-y-auto space-y-2">
+            <div
+              v-for="(pf, pfIdx) in pendingMediaFiles"
+              :key="pf.key"
+              class="flex items-center gap-2 bg-black/5 rounded-lg p-2"
+            >
+              <span class="text-xl flex-shrink-0">
+                {{ pf.file.type.startsWith('video/') ? '🎬' : pf.file.type.startsWith('audio/') ? '🎵' : pf.file.type.startsWith('image/') ? '🖼️' : '📄' }}
+              </span>
+              <div class="min-w-0 flex-1">
+                <div class="text-sm font-medium truncate">{{ pf.file.name }}</div>
+                <div class="text-xs text-gray-400">{{ formatFileSize(pf.file.size) }}</div>
+              </div>
+              <button
+                type="button"
+                class="text-xs text-gray-400 hover:text-red-500 px-1"
+                title="Hapus dari daftar"
+                @click="removePendingMedia(pfIdx)"
+              >✕</button>
             </div>
           </div>
 
@@ -1400,8 +1405,8 @@ function onSenderMenuKeydown(e) {
 // ═══════════════════════════════════════════════════════
 // D4 — Media Preview Modal (attach file/paste → preview + caption → send)
 // ═══════════════════════════════════════════════════════
-const pendingMediaFile = ref(null)
-const pendingMediaPreviewUrl = ref(null)
+// v4.6.42 — multi-file: array { key, file, previewUrl } + caption satu utk semua
+const pendingMediaFiles = ref([])
 const pendingMediaCaption = ref('')
 const captionInputRef = ref(null)
 
@@ -1412,11 +1417,15 @@ function formatFileSize(bytes) {
   return (bytes / (1024 * 1024)).toFixed(2) + ' MB'
 }
 
+// v4.6.42 — batas jumlah file per kirim (sequential upload; hindari flood WA)
+const MAX_MEDIA_FILES = 10
+
 function onFileSelected(event) {
-  const file = event.target.files?.[0]
-  if (!file) return
+  // v4.6.42 — MULTI: ambil SEMUA file yang dipilih (sebelumnya cuma files[0])
+  const files = Array.from(event.target.files || [])
+  if (!files.length) return
   if (props.sendDisabled || props.sendingMedia) { event.target.value = ''; return }
-  openMediaPreview(file)
+  openMediaPreview(files)
   event.target.value = '' // reset so same file can be re-selected
 }
 
@@ -1425,35 +1434,49 @@ function onReplyPaste(event) {
   if (!files || files.length === 0) return
   event.preventDefault()
   if (props.sendDisabled || props.sendingMedia) return
-  openMediaPreview(files[0])
+  openMediaPreview([files[0]])
 }
 
-function openMediaPreview(file) {
-  pendingMediaFile.value = file
-  pendingMediaCaption.value = props.replyText || ''
-  if (file.type.startsWith('image/')) {
-    pendingMediaPreviewUrl.value = URL.createObjectURL(file)
-  } else {
-    pendingMediaPreviewUrl.value = null
+function buildPendingEntry(file, idx) {
+  return {
+    key: `${Date.now()}-${idx}-${file.name}`,
+    file,
+    previewUrl: file.type.startsWith('image/') ? URL.createObjectURL(file) : null,
   }
+}
+
+function openMediaPreview(files) {
+  const list = (Array.isArray(files) ? files : [files]).filter(Boolean).slice(0, MAX_MEDIA_FILES)
+  if (!list.length) return
+  pendingMediaFiles.value = list.map((f, i) => buildPendingEntry(f, i))
+  pendingMediaCaption.value = props.replyText || ''
   nextTick(() => captionInputRef.value?.focus())
 }
 
+function removePendingMedia(idx) {
+  const entry = pendingMediaFiles.value[idx]
+  if (!entry) return
+  if (entry.previewUrl) URL.revokeObjectURL(entry.previewUrl)
+  pendingMediaFiles.value.splice(idx, 1)
+}
+
 function confirmSendMedia() {
-  const file = pendingMediaFile.value
+  const entries = pendingMediaFiles.value.slice()
+  if (!entries.length) return
   const caption = pendingMediaCaption.value.trim()
   // Sync caption to parent replyText
   emit('update:replyText', caption)
-  emit('upload-media', { file, caption, target: { files: [file], value: '' } })
+  // v4.6.42 — kirim SEMUA file sekaligus (Dashboard antre sequential, 1 request per file)
+  const files = entries.map(e => e.file)
+  emit('upload-media', { files, file: files[0], caption, target: { files, value: '' } })
   cancelSendMedia()
 }
 
 function cancelSendMedia() {
-  if (pendingMediaPreviewUrl.value) {
-    URL.revokeObjectURL(pendingMediaPreviewUrl.value)
+  for (const e of pendingMediaFiles.value) {
+    if (e.previewUrl) URL.revokeObjectURL(e.previewUrl)
   }
-  pendingMediaFile.value = null
-  pendingMediaPreviewUrl.value = null
+  pendingMediaFiles.value = []
   pendingMediaCaption.value = ''
 }
 

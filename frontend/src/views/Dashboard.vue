@@ -419,6 +419,52 @@ const isDesktop = computed(() => !isMobile.value)
 const currentChat = ref(null)
 const currentMessages = ref([])
 const loadingMessages = ref(false)
+// v4.6.42 — FIX race "bubble No content di kanan saat pelanggan balas cepat":
+// selama fetchChat (selectChat) berjalan, currentMessages BELUM berisi thread
+// asli (masih []). Event new_message yang datang di jendela itu dulu di-push
+// ke [] lalu array ditimpa hasil GET → pesan hilang / muncul bubble aneh.
+// Sekarang: buffer per chatId, lalu di-flush SETELAH fetchChat selesai.
+// (pendingNewMessages: [{chatId, message}] — max 200 entri, FIFO.)
+const pendingNewMessages = []
+const PENDING_NEW_MSG_MAX = 200
+// true selama selectChat/fetchChat berjalan untuk chat yang sedang dibuka
+let _chatFetchInFlight = false
+function bufferPendingNewMessage(chatId, message) {
+  if (!message || message.id == null) return
+  if (pendingNewMessages.length >= PENDING_NEW_MSG_MAX) pendingNewMessages.shift()
+  pendingNewMessages.push({ chatId, message })
+  return null
+}
+// Flush buffer ke currentMessages untuk chat aktif (dedupe by id / waMessageId).
+function flushPendingNewMessages(chatId) {
+  let added = 0
+  for (let i = pendingNewMessages.length - 1; i >= 0; i--) {
+    const item = pendingNewMessages[i]
+    if (item.chatId !== chatId) continue
+    pendingNewMessages.splice(i, 1)
+    const msg = item.message
+    const exists = currentMessages.value.some(m =>
+      m.id === msg.id ||
+      (msg.waMessageId && m.waMessageId === msg.waMessageId)
+    )
+    if (!exists) {
+      currentMessages.value.push(msg)
+      added++
+    }
+  }
+  if (added) {
+    // urutkan kronologis (timestamp ASC, fallback id) — stabil utk pesan yg datang
+    // beruntun saat fetch in-flight
+    currentMessages.value.sort((a, b) => {
+      const ta = new Date(a.timestamp).getTime() || 0
+      const tb = new Date(b.timestamp).getTime() || 0
+      if (ta !== tb) return ta - tb
+      return (a.id || 0) - (b.id || 0)
+    })
+    nextTick(scrollToBottom)
+  }
+  return added
+}
 const replyText = ref('')
 const sending = ref(false)
 const sendingMedia = ref(false)
@@ -714,12 +760,20 @@ async function selectChat(chat, opts = {}) {
   }
 
   // Set a minimal placeholder so the template switches to chat view immediately
+  // v4.6.42 — tandai fetch in-flight supaya onNewMessage MENAMPUNG event di
+  // jendela ini (bukan push ke currentMessages yang masih thread LAMA / kosong).
+  _chatFetchInFlight = true
   currentChat.value = chat
   socketStore.joinChat(chatId)
   // Await the full fetch BEFORE setting currentChat so the reply box renders with full data
   await chats.fetchChat(chatId)
+  _chatFetchInFlight = false
   if (!chats.currentChat) {
     // v0.1.24 — chat tidak dapat diakses (404/403): jangan diam-diam balik ke list
+    // v4.6.42 — buang buffer chat ini (tidak jadi ditampilkan)
+    for (let i = pendingNewMessages.length - 1; i >= 0; i--) {
+      if (pendingNewMessages[i].chatId === chatId) pendingNewMessages.splice(i, 1)
+    }
     currentChat.value = null
     socketStore.leaveChat(chatId)
     if (isMobile.value) router.replace('/')
@@ -732,6 +786,9 @@ async function selectChat(chat, opts = {}) {
   }
   currentChat.value = chats.currentChat
   currentMessages.value = chats.currentMessages
+  // v4.6.42 — pakai buffer: pesan yang masuk SELAMA fetchChat ditambahkan ke
+  // thread asli (dedupe) → tidak hilang / tidak jadi bubble aneh.
+  flushPendingNewMessages(chatId)
   // v0.5.1 — clear highlight "transfer belum dibaca" di list (optimistic):
   // server sudah clear transferUnseen saat assignee membuka chat; ikuti state
   // dari respon GET supaya viewer non-assignee gak menghapus highlight orang lain.
@@ -897,9 +954,13 @@ async function sendReply() {
 }
 
 async function handleFileUpload(payload) {
-  // D4 — support both legacy event object and new payload { file, caption, target }
-  const file = payload?.file || payload?.target?.files?.[0]
-  if (!file) return
+  // D4 — support both legacy event object and new payload { file, files, caption, target }
+  // v4.6.42 — multi-file: payload.files (array) → upload SEQUENTIAL, 1 request per file
+  // (urutan WA terjaga, tidak flood). Legacy single-file (payload.file) tetap jalan.
+  const files = (payload?.files && payload.files.length)
+    ? Array.from(payload.files)
+    : (payload?.file ? [payload.file] : Array.from(payload?.target?.files || []).slice(0, 1))
+  if (!files.length) return
 
   // v3.8 — tenant locked → JANGAN kirim media (backend juga 403)
   if (tenantLocked.value) {
@@ -910,38 +971,58 @@ async function handleFileUpload(payload) {
 
   // D4 — caption from payload or fallback to replyText
   const caption = payload?.caption !== undefined ? payload.caption : replyText.value.trim()
+  const chatId = currentChat.value?.id
+  if (!chatId) return
 
   sendingMedia.value = true
+  let sent = 0
+  let failed = 0
   try {
-    const formData = new FormData()
-    formData.append('file', file)
-    if (caption) {
-      formData.append('caption', caption)
-    }
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i]
+      try {
+        const formData = new FormData()
+        formData.append('file', file)
+        // caption hanya di file pertama (semua file satu pesan caption bila >1?)
+        // → kirim caption di SEMUA file supaya tiap bubble punya teks (perilaku sama
+        //   seperti sebelumnya utk 1 file). Bisa diubah kalau mau caption sekali saja.
+        if (caption) {
+          formData.append('caption', caption)
+        }
 
-    const res = await axios.post(
-      `${API}/api/chats/${currentChat.value.id}/media`,
-      formData,
-      {
-        headers: {
-          'Content-Type': 'multipart/form-data',
-          Authorization: `Bearer ${auth.token}`,
-        },
+        const res = await axios.post(
+          `${API}/api/chats/${chatId}/media`,
+          formData,
+          {
+            headers: {
+              'Content-Type': 'multipart/form-data',
+              Authorization: `Bearer ${auth.token}`,
+            },
+          }
+        )
+
+        // Add message to current list (if not already from socket)
+        const exists = currentMessages.value.some(m => m.id === res.data.message.id)
+        if (!exists) {
+          currentMessages.value.push(res.data.message)
+        }
+        sent++
+        if (files.length > 1) {
+          toastStore.show({ icon: '📤', title: 'Mengirim media', message: `${i + 1}/${files.length} terkirim…` })
+        }
+        scrollToBottom()
+      } catch (e) {
+        console.error('Media upload error:', e)
+        failed++
+        toastStore.show({ icon: '⚠️', title: 'Gagal kirim media', message: (e.response?.data?.error || e.message) + ` (${file.name || 'file ' + (i + 1)})` })
       }
-    )
-
-    // Add message to current list (if not already from socket)
-    const exists = currentMessages.value.some(m => m.id === res.data.message.id)
-    if (!exists) {
-      currentMessages.value.push(res.data.message)
     }
 
-    replyText.value = ''
-    socketStore.emitStopTyping(currentChat.value.id, auth.user.id)
-    scrollToBottom()
-  } catch (e) {
-    console.error('Media upload error:', e)
-    toastStore.show({ icon: '⚠️', title: 'Gagal kirim media', message: e.response?.data?.error || e.message })
+    if (sent > 0) {
+      replyText.value = ''
+      socketStore.emitStopTyping(chatId, auth.user.id)
+      scrollToBottom()
+    }
   } finally {
     sendingMedia.value = false
     // Clear file input so same file can be selected again
@@ -1479,16 +1560,30 @@ function handleLogout() {
 
 // v0.1.23 — JANGAN skip own outgoing: pesan dari Tangan Kanan gak lewat sendReply
 function onNewMessage(data) {
+  const msg = data?.message
+  // v4.6.42 — guard: pesan tanpa id & tanpa content/mediaType bukan bubble nyata
+  // (mis. event protokol / echo aneh) — jangan sampai jadi "No content" di thread.
+  if (!msg || (msg.id == null && !msg.content && !msg.mediaType)) {
+    return
+  }
   if (currentChat.value && data.chatId === currentChat.value.id) {
-    // Dedup: skip if message already exists
-    const exists = currentMessages.value.some(m =>
-      m.id === data.message.id ||
-      (data.message.waMessageId && m.waMessageId === data.message.waMessageId)
-    )
-    if (!exists) {
-      currentMessages.value.push(data.message)
-      chats.markRead(data.chatId)
-      scrollToBottom()
+    // v4.6.42 — kalau fetchChat lagi jalan (baru buka chat / ganti chat), ARRAY
+    // currentMessages belum thread asli (masih [] atau thread chat lama) →
+    // tampung dulu, flush setelah fetch selesai (dedupe). Ini akar "No content
+    // di kanan / pesan hilang saat pelanggan balas cepat".
+    if (_chatFetchInFlight) {
+      bufferPendingNewMessage(data.chatId, msg)
+    } else {
+      // Dedup: skip if message already exists
+      const exists = currentMessages.value.some(m =>
+        m.id === data.message.id ||
+        (data.message.waMessageId && m.waMessageId === data.message.waMessageId)
+      )
+      if (!exists) {
+        currentMessages.value.push(data.message)
+        chats.markRead(data.chatId)
+        scrollToBottom()
+      }
     }
   }
   // Update chat list (only for incoming messages)
@@ -1958,11 +2053,14 @@ function onAppResumeSync() {
     // Thread yang lagi dibuka ikut disinkronkan (pes baru saat app freeze)
     if (currentChat.value) {
       const chatId = currentChat.value.id
+      _chatFetchInFlight = true
       chats.fetchChat(chatId).then(() => {
+        _chatFetchInFlight = false
         if (chats.currentChat?.id === chatId && currentChat.value?.id === chatId) {
           currentChat.value = chats.currentChat
           if (chats.currentMessages.length !== currentMessages.value.length) {
             currentMessages.value = chats.currentMessages
+            flushPendingNewMessages(chatId)
             nextTick(scrollToBottom)
           }
         }
