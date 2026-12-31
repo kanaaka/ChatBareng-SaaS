@@ -1,3 +1,24 @@
+# v4.6.47 — Fix lanjutan alignment composer mobile: textarea `block` + tombol + flex center — 2027-01-01
+
+Lapor user (screenshot mobile): setelah v4.6.46 tombol "+", tombol send, dan field
+composer masih belum align — jarak tidak konstan, posisi vertikal tidak center.
+
+## Akar (diukur via CDP di Chrome 18801, viewport 390px)
+- `flex items-end` di composer: tombol "+" & send 44px (bottom 64), tapi wrapper
+  textarea tingginya **51px** → textarea top 13 / bottom 57 → 7px lebih tinggi.
+  Penyebab: `<textarea>` default `display:inline-block` → baseline descender gap
+  ~7px di dalam wrapper `flex-1`.
+- Ikon "+" di dalam tombol 44px tidak pas tengah (svgCx 32 vs btnCx 34, 2px) karena
+  `p-2` + min-width 44.
+- `gap-2` (8px) sebenarnya konsisten setelah `block` — jarak kiri/kanan 8px.
+
+## Perubahan (ChatDetail.vue)
+- textarea composer: tambah class `block` (hapus inline-block baseline gap) →
+  wrapper 44px, top 13 / bottom 57, cy 35 sama dengan tombol "+" & send.
+- tombol "+" mobile: `w-11 h-11 ... flex items-center justify-center` (44px, ikon
+  tepat tengah) — ganti `p-2` + inline min-width/min-height.
+- `tests/v4647-composer-align2.test.js` (3 kasus) — total 107 pass.
+
 # v4.6.46 — Fix alignment tombol send di composer mobile (44px) — 2026-12-31
 
 Lapor user (screenshot, mobile): tombol send bulat di kanan composer tidak sejajar

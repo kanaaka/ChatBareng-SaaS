@@ -617,9 +617,8 @@
         <button
           @click.stop="attachMenuOpen = !attachMenuOpen"
           :disabled="sendingMedia"
-          class="p-2 rounded-full text-gray-500 hover:text-wa-green hover:bg-gray-100 disabled:opacity-50"
+          class="w-11 h-11 rounded-full text-gray-500 hover:text-wa-green hover:bg-gray-100 disabled:opacity-50 flex items-center justify-center flex-shrink-0"
           title="Aksi"
-          style="min-width: 44px; min-height: 44px;"
         >
           <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4" />
@@ -794,7 +793,7 @@
           @paste="onReplyPaste($event)"
           :placeholder="replyPlaceholder"
           :disabled="sendingMedia"
-          class="w-full px-4 py-2.5 border border-[var(--md-sys-color-outline)] rounded-2xl text-[var(--md-sys-color-on-surface)] placeholder:text-[var(--md-sys-color-on-surface-variant)] bg-transparent focus:ring-2 focus:ring-wa-green focus:border-transparent disabled:opacity-50 resize-none overflow-y-auto leading-snug"
+          class="block w-full px-4 py-2.5 border border-[var(--md-sys-color-outline)] rounded-2xl text-[var(--md-sys-color-on-surface)] placeholder:text-[var(--md-sys-color-on-surface-variant)] bg-transparent focus:ring-2 focus:ring-wa-green focus:border-transparent disabled:opacity-50 resize-none overflow-y-auto leading-snug"
           style="max-height: 10.5rem"
         ></textarea>
       </div>
