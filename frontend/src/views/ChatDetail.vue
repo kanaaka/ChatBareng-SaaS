@@ -802,17 +802,16 @@
       <button
         v-if="sendingMedia"
         disabled
-        class="bg-gray-400 text-white rounded-full w-10 h-10 flex items-center justify-center flex-shrink-0"
+        class="bg-gray-400 text-white rounded-full w-11 h-11 flex items-center justify-center flex-shrink-0"
       >
         <svg class="w-5 h-5 animate-spin" fill="none" stroke="currentColor" viewBox="0 0 24 24">
           <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v1m6 0v1m-6 2h6m-6 2h6m-6 2h6M6 8h.01M6 12h.01M6 16h.01" />
         </svg>
       </button>
       <button
-        v-else
         @click="$emit('send')"
         :disabled="!replyText.trim() || sending"
-        class="bg-wa-green text-white rounded-full w-10 h-10 flex items-center justify-center hover:bg-green-600 disabled:opacity-50 flex-shrink-0"
+        class="bg-wa-green text-white rounded-full w-11 h-11 flex items-center justify-center hover:bg-green-600 disabled:opacity-50 flex-shrink-0"
       >
         <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
           <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>

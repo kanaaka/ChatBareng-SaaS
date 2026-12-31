@@ -1,3 +1,15 @@
+# v4.6.46 — Fix alignment tombol send di composer mobile (44px) — 2026-12-31
+
+Lapor user (screenshot, mobile): tombol send bulat di kanan composer tidak sejajar
+dengan tombol "+" dan field input — kelihatan turun/kecil. Penyebab: composer
+`flex items-end`, tombol "+" 44×44 (min-width/min-height) dan textarea ≈44px,
+sedangkan tombol send `w-10 h-10` (40px) → 4px lebih pendek → tidak sejajar.
+
+## Perubahan
+- `frontend/src/views/ChatDetail.vue`: tombol send & state sending jadi `w-11 h-11`
+  (44px) — sama dengan tombol "+" & textarea. Desktop ikut (konsisten).
+- `tests/v4646-composer-align.test.js` (2 kasus) — total 104 pass.
+
 # v4.6.45 — Redaksi data pribadi di CHANGELOG + aturan kontribusi (repo publik) — 2026-12-30
 
 Repo ini publik; beberapa entri CHANGELOG lama memuat data pribadi (nama
